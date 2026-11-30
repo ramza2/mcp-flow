@@ -1,0 +1,9 @@
+[Unit]
+Description=MCPFlow encrypted automatic backup
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/mcp-flow
+ExecStart=/usr/bin/python3 %h/mcp-flow/scripts/backup.py
+UMask=0077
+TimeoutStartSec=45min

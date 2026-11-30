@@ -1,0 +1,10 @@
+[Unit]
+Description=MCPFlow daily automatic backup (04:30 KST)
+
+[Timer]
+OnCalendar=*-*-* 04:30:00 Asia/Seoul
+Persistent=false
+Unit=mcpflow-backup.service
+
+[Install]
+WantedBy=timers.target

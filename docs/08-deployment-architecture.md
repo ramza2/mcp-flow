@@ -535,6 +535,17 @@ clean environment
 
 ---
 
+### OPS-02 자동 백업
+
+- 운영 계정의 `~/mcpflow-ops-backups/auto` 전용 디렉터리, 매일 04:30 KST user timer(미실행분 즉시 재실행하지 않음). 설치/활성화 및 최초 백업은 별도 승인 후 수행한다.
+- PostgreSQL custom dump + roles-only, mcpflow-factory 버킷 mirror, .env.server, 서버 secret 6종, base/server Compose, 수동 배포 YAML pin 및 컨테이너 image/lineage manifest를 포함한다. Redis broker 및 Docker 이미지 본체는 포함하지 않는다.
+- 전체 tar를 OpenSSL AES-256-CBC PBKDF2(iterations 200000)로 암호화한다. 외부 키 파일 `~/.config/mcpflow/backup.key`(운영 계정 전용 0600, 충분한 무작위 키)를 별도 안전하게 준비하고 오프사이트에 보관한다. 키는 자동 생성/회전하지 않는다.
+- SHA256, pg_restore TOC, object tar 구조, 암호화 round-trip 검증 후 atomic rename/verified.ok. SHA256은 손상 검출용이며 악의적 변경에 대한 인증을 제공하지 않는다.
+- flock으로 자동 백업 중복 방지, 정상 완료 후 최근 14개 일별 날짜 및 추가 4개 ISO 주별 최신본 보존. 수동/레거시/미검증/손상 백업은 자동 삭제하지 않는다. 정상 실패는 staging 정리, 강제 종료 잔여 staging(평문 가능)은 관리자가 확인 후 안전하게 처리한다.
+- DB와 Object Storage 사이의 원자적 시점 일관성은 보장하지 않는다. mirror는 객체 파일 표현/복구 제약을 검증해야 하며, 이미지 본체/키/백업의 외부 보관과 격리 복구 훈련이 별도 필요하다. 복구 성공은 백업 성공과 별도 판정한다.
+
+---
+
 ## 21. Migration
 
 배포순서:
