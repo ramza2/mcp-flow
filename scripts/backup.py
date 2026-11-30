@@ -34,14 +34,13 @@ SECRETS = ("postgres_admin_password", "postgres_migration_password",
 PG_AUTH = 'export PGPASSWORD="$(cat /run/secrets/postgres_admin_password)"; exec "$@"'
 MIRROR = r'''set -eu
 umask 077
-d="$(mktemp -d /tmp/mcpflow-backup.XXXXXX)"
-trap 'rm -rf -- "$d"' EXIT
+d="$1"
 mkdir "$d/objects"
 mc --config-dir "$d/config" alias set backup http://127.0.0.1:9000 \
   "$(cat /run/secrets/minio_root_user)" "$(cat /run/secrets/minio_root_password)" >/dev/null
 mc --config-dir "$d/config" mirror backup/mcpflow-factory "$d/objects" >/dev/null
-tar -C "$d" -cf - objects
 '''
+MIRROR_TEMP = re.compile(r"/tmp/mcpflow-backup\.[a-zA-Z0-9]{6}\Z")
 
 
 def run(args, *, output=None, input_file=None, timeout=600):
@@ -139,6 +138,23 @@ def pg(cid, *args, output=None, input_file=None):
                 *args], output=output, input_file=input_file)
 
 
+def mirror_objects(cid, target):
+    # Docker daemon produces the tar stream; the MinIO image needs no tar binary.
+    # Use a fresh private directory, and copy only objects (never mc credentials).
+    directory = run(["docker", "exec", cid, "sh", "-ec",
+                     "umask 077; mktemp -d /tmp/mcpflow-backup.XXXXXX"])
+    if not MIRROR_TEMP.fullmatch(directory):
+        raise RuntimeError("unexpected mirror staging path")
+    try:
+        run(["docker", "exec", cid, "sh", "-ec", MIRROR, "backup", directory],
+            timeout=1800)
+        run(["docker", "cp", f"{cid}:{directory}/objects", "-"],
+            output=target, timeout=1800)
+    finally:
+        # Cleanup failure also fails the backup; never publish or prune on failure.
+        run(["docker", "exec", cid, "rm", "-rf", "--", directory])
+
+
 def encrypt(source, target, *, decrypt=False):
     args = ["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", ITERATIONS]
     args += ["-d"] if decrypt else ["-salt"]
@@ -207,7 +223,7 @@ def collect(stage):
         raise RuntimeError("roles dump empty or invalid")
     (phase / "database.toc").write_text(listing + "\n")
     objects = phase / "objects.tar"
-    run(["docker", "exec", minio_id, "sh", "-ec", MIRROR], output=objects, timeout=1800)
+    mirror_objects(minio_id, objects)
     with tarfile.open(objects, "r:") as tf:
         members = tf.getmembers()
         if not members or any(
