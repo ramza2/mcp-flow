@@ -18,6 +18,8 @@ Commands:
   --restart      Restart runtime services
   --down         Stop MCPFlow containers without deleting volumes
   --help         Show this help
+
+Mutating commands refuse manual deployment pins or unknown Compose lineage.
 EOF
 }
 
@@ -30,6 +32,27 @@ require_cmd() {
 
 compose() {
   docker compose --env-file "$ENV_FILE" "${COMPOSE_FILES[@]}" "$@"
+}
+
+# Manual service image pins must never be silently replaced by the base stack.
+# Inspect stopped containers too; they retain the Compose configuration lineage.
+guard_managed_deployment() {
+  local pin_dir="$HOME/.local/share/mcpflow/deploy"
+  local ids cid config_files expected
+  if [[ -e "$pin_dir" || -L "$pin_dir" ]]; then
+    fail "Manual deployment directory detected; use the approved service-specific procedure."
+  fi
+  require_cmd docker
+  expected="$ROOT_DIR/compose.yaml,$ROOT_DIR/compose.server.yaml"
+  ids="$(docker ps -aq --filter label=com.docker.compose.project=mcpflow 2>/dev/null)" ||
+    fail "Cannot inspect MCPFlow containers; refusing to modify deployment."
+  while IFS= read -r cid; do
+    [[ -n "$cid" ]] || continue
+    config_files="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}' "$cid" 2>/dev/null)" ||
+      fail "Cannot inspect MCPFlow Compose lineage; refusing to modify deployment."
+    [[ "$config_files" == "$expected" ]] ||
+      fail "Non-standard or unknown MCPFlow Compose lineage; use the approved service-specific procedure."
+  done <<< "$ids"
 }
 
 read_default() {
@@ -380,12 +403,12 @@ down() {
 
 cd "$ROOT_DIR"
 case "${1:-deploy}" in
-  deploy) deploy ;;
-  --reconfigure) write_env; deploy_core ;;
+  deploy) guard_managed_deployment; deploy ;;
+  --reconfigure) guard_managed_deployment; write_env; deploy_core ;;
   --status) status ;;
   --logs) logs ;;
-  --restart) restart_runtime ;;
-  --down) down ;;
+  --restart) guard_managed_deployment; restart_runtime ;;
+  --down) guard_managed_deployment; down ;;
   --help|-h) usage ;;
   *) usage; fail "Unknown command: $1" ;;
 esac
