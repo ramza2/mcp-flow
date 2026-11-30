@@ -32,6 +32,12 @@ infra/secrets/server/    서버용 secret 파일, 자동 생성, Git 제외
 
 서버에서 `compose.local.yaml`을 함께 사용하지 않는다.
 
+## 2.1 수동 운영 이미지 pin 보호
+
+운영 계정의 `~/.local/share/mcpflow/deploy` 경로가 존재하거나, Docker의 `mcpflow` 프로젝트 컨테이너(정지 포함)가 현재 저장소의 `compose.yaml,compose.server.yaml` 이외의 Compose config-files 계보를 사용하면 `deploy`, `--reconfigure`, `--restart`, `--down`은 설정 변경 전에 중단한다. Docker 조회 실패, 라벨 누락도 차단한다. 경로의 존재 자체를 보수적인 수동 운영 표식으로 간주하며 과거 롤백 파일만 남아 있어도 자동 해제하지 않는다.
+
+`--status`, `--logs`, `--help`는 기존 조회 동작을 유지한다. 이 보호는 현재 스크립트의 진입점에 한정되며 이전 버전 스크립트나 직접 Docker 명령을 보호하지 않는다. 수동 운영 중에는 승인된 서비스 단위 override 절차를 사용하고, 차단을 우회하려고 파일/라벨을 삭제하지 않는다. 별도의 정합화 검증 후 표준 배포 전환을 승인받는다.
+
 ## 3. 최초 배포
 
 PR/branch 또는 배포 대상 revision을 checkout한 뒤 저장소 루트에서 실행한다.

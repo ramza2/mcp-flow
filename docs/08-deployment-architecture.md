@@ -562,6 +562,8 @@ expand → migrate data → application switch → contract
 
 ## 22. 배포·Rollback
 
+서비스별 이미지 pin/외부 Compose override를 사용하는 수동 운영 상태에서는 기본 전체 배포·재설정·재시작·종료 명령을 차단한다. 서버 배포 진입점은 변경 전에 운영 계정의 수동 배포 디렉터리와 `mcpflow` 프로젝트 컨테이너(정지 포함)의 Compose config-files 라벨을 검사하며, 확인 실패 또는 비표준 계보는 fail-closed 처리한다. 조회 명령은 유지한다. 승인된 서비스 단위 절차로 기존 override·immutable image·rollback 정보를 보존하고, 자동 정합화나 override 삭제를 수행하지 않는다.
+
 Release tag/image는 `latest`만 사용하지 않고 최소 version 또는 commit SHA를 추적한다.
 
 Rollback 판단:
