@@ -26,6 +26,47 @@ class BackupTests(unittest.TestCase):
         (p / "verified.ok").write_text("MCPFLOW_BACKUP_VERIFIED_V1\n")
         return p
 
+    def test_mirror_archive_via_docker_cp(self):
+        directory = "/tmp/mcpflow-backup.Abc123"
+        target = self.root / "objects.tar"
+        with patch.object(b, "run", side_effect=[directory, "", None, ""]) as cmd:
+            b.mirror_objects("cid", target)
+        from unittest.mock import call
+        self.assertEqual(cmd.call_args_list, [
+            call(["docker", "exec", "cid", "sh", "-ec",
+                  "umask 077; mktemp -d /tmp/mcpflow-backup.XXXXXX"]),
+            call(["docker", "exec", "cid", "sh", "-ec", b.MIRROR, "backup", directory],
+                 timeout=1800),
+            call(["docker", "cp", f"cid:{directory}/objects", "-"],
+                 output=target, timeout=1800),
+            call(["docker", "exec", "cid", "rm", "-rf", "--", directory]),
+        ])
+        self.assertNotIn("tar ", b.MIRROR)
+        self.assertIn("mirror backup/mcpflow-factory", b.MIRROR)
+
+    def test_mirror_or_copy_failure_cleans_staging(self):
+        directory = "/tmp/mcpflow-backup.Abc123"
+        for responses in ([directory, RuntimeError("mirror failed"), ""],
+                          [directory, "", RuntimeError("copy failed"), ""]):
+            with self.subTest(responses=responses):
+                with patch.object(b, "run", side_effect=responses) as cmd:
+                    with self.assertRaises(RuntimeError):
+                        b.mirror_objects("cid", self.root / "objects.tar")
+                    cmd.assert_called_with(["docker", "exec", "cid", "rm", "-rf", "--", directory])
+
+    def test_invalid_staging_path_never_copied_or_removed(self):
+        with patch.object(b, "run", return_value="/tmp/other-project") as cmd:
+            with self.assertRaises(RuntimeError):
+                b.mirror_objects("cid", self.root / "objects.tar")
+            self.assertEqual(cmd.call_count, 1)
+
+    def test_cleanup_failure_is_not_success(self):
+        with patch.object(b, "run", side_effect=[
+            "/tmp/mcpflow-backup.Abc123", "", None, RuntimeError("cleanup failed")
+        ]):
+            with self.assertRaises(RuntimeError):
+                b.mirror_objects("cid", self.root / "objects.tar")
+
     def test_verified_and_corruption(self):
         p = self.complete(dt.date(2026, 11, 30))
         self.assertTrue(b.verified(p))

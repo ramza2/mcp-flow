@@ -261,3 +261,7 @@ docker compose \
 - DB와 Object Storage 사이의 원자적 시점 일관성은 보장하지 않는다. mirror는 객체 파일 표현/복구 제약을 검증해야 하며, 이미지 본체/키/백업의 외부 보관과 격리 복구 훈련이 별도 필요하다. 복구 성공은 백업 성공과 별도 판정한다.
 
 템플릿: `infra/systemd/mcpflow-backup.service`, `infra/systemd/mcpflow-backup.timer`. 운영 적용 전 격리된 모의 테스트와 서버 preflight로 명령, 권한, 저장 경로, mc 지원, 스케줄 충돌, 키 보관을 검증한다. 승인된 설치 후 user systemd의 unit 상태 및 journal에서 MCPFLOW_AUTO_BACKUP_PASS/FAIL을 확인한다. 백업 스크립트는 지정 컨테이너의 데이터만 읽으며 배포 스크립트를 호출하지 않는다.
+
+### MinIO 객체 아카이브 호환성
+
+MinIO 컨테이너에는 tar 실행 파일이 필요하지 않다. 지정 컨테이너의 고유한 0700 임시 디렉터리에서 mc mirror로 mcpflow-factory 객체만 수집한 뒤 `docker cp <container-id>:<temporary-directory>/objects -`의 Docker daemon 아카이브 스트림을 호스트의 private staging에 저장한다. mc 설정/인증정보 디렉터리는 복사하지 않는다. 정상·오류 모두 해당 임시 경로만 정리하며 실패 시 백업 확정 및 retention을 수행하지 않는다. 강제 종료·컨테이너 장애로 정리에 실패하면 임시 파일이 남을 수 있으므로 관리자가 해당 경로를 확인 후 안전하게 정리한다. 운영 적용 전 비민감 임시 fixture를 사용하여 실제 Docker cp 스트림의 objects 루트와 파일 내용을 검증한다. 이미지 변경·패키지 설치·재시작은 필요하지 않다.
