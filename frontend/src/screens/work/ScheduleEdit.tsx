@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
-import { RefreshCw } from 'lucide-react';
+import { ChevronDown, ChevronUp, RefreshCw } from 'lucide-react';
 import PageHeader from '../../components/ui/PageHeader';
 import Button from '../../components/ui/Button';
 import { ErrorState, InlineAlert, LoadingSkeleton } from '../../components/ui/EmptyState';
@@ -98,6 +98,8 @@ export default function ScheduleEdit() {
   const [misfire, setMisfire] = useState<ScheduleMisfirePolicy>('SKIP');
   const [maxCatchUp, setMaxCatchUp] = useState(1);
   const [saving, setSaving] = useState(false);
+  const submitting = useRef(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -165,7 +167,7 @@ export default function ScheduleEdit() {
 
   useEffect(() => {
     setVersions([]);
-    if (!logicalTargetId) return;
+    if (!logicalTargetId) { setVersionLoading(false); return; }
     const controller = new AbortController();
     setVersionLoading(true);
     setTargetError(null);
@@ -224,20 +226,29 @@ export default function ScheduleEdit() {
     ? versionId
     : existing?.target_type === targetType ? existing.target_id : '';
 
+  const selectedTarget = targets.find(target => target.id === logicalTargetId);
+  const suggestedName = selectedTarget ? `${selectedTarget.name} 예약`.slice(0, 255) : '';
+  const saveName = name.trim() || (isNew ? suggestedName : '');
+
   const handleSave = async () => {
+    if (submitting.current || readOnly) return;
     setFormError(null);
     setNotice(null);
-    if (!name.trim()) { setFormError('예약 이름을 입력해 주세요.'); return; }
+    if (!saveName) { setFormError('예약 이름을 입력하거나 실행 대상을 선택해 주세요.'); return; }
     if (existing && configLocked) {
+      submitting.current = true;
       setSaving(true);
       try {
-        await updateSchedule(existing.id, { name: name.trim(), description: description.trim() || null }, existing.lock_version);
+        await updateSchedule(existing.id, { name: saveName, description: description.trim() || null }, existing.lock_version);
         navigate('/schedules');
-      } catch (err) { setFormError(errorText(err)); } finally { setSaving(false); }
+      } catch (err) { setFormError(errorText(err)); } finally { submitting.current = false; setSaving(false); }
       return;
     }
-    if (!pinnedTargetId) { setFormError('게시·검증이 완료된 대상 버전을 선택해 주세요.'); return; }
-    if (!timezone.trim()) { setFormError('IANA 시간대가 필요합니다. 예: Asia/Seoul'); return; }
+    if (!pinnedTargetId || (logicalTargetId && (targetLoading || versionLoading || !selectedTarget
+        || !versions.some(version => version.id === versionId)))) {
+      setFormError('게시·검증이 완료된 대상 버전을 선택해 주세요.'); return;
+    }
+    if (!timezone.trim()) { setAdvancedOpen(true); setFormError('IANA 시간대가 필요합니다. 예: Asia/Seoul'); return; }
     const expression = scheduleType === 'ONCE'
       ? (existing?.schedule_type === 'ONCE' && existing.schedule_expression.slice(0, 16) === oneTimeAt
         ? existing.schedule_expression : `${oneTimeAt}:00`)
@@ -249,6 +260,7 @@ export default function ScheduleEdit() {
       setFormError('반복 간격은 1 이상의 정수로 입력해 주세요.'); return;
     }
     if (!Number.isInteger(maxCatchUp) || maxCatchUp < 1 || maxCatchUp > 100) {
+      setAdvancedOpen(true);
       setFormError('최대 보충 실행 횟수는 1~100 사이 정수로 지정해 주세요.'); return;
     }
     let inputs: Record<string, JsonValue>;
@@ -267,12 +279,13 @@ export default function ScheduleEdit() {
       }
     }
     const payload = {
-      name: name.trim(), description: description.trim() || null,
+      name: saveName, description: description.trim() || null,
       target_type: targetType, target_id: pinnedTargetId,
       schedule_type: scheduleType, schedule_expression: expression,
       timezone: timezone.trim(), inputs,
       overlap_policy: overlap, misfire_policy: misfire, max_catch_up: maxCatchUp,
     };
+    submitting.current = true;
     setSaving(true);
     try {
       if (existing) {
@@ -292,12 +305,14 @@ export default function ScheduleEdit() {
     } catch (err) {
       setFormError(errorText(err));
     } finally {
+      submitting.current = false;
       setSaving(false);
     }
   };
 
   const handleStatus = async () => {
-    if (!existing || (existing.status !== 'ACTIVE' && existing.status !== 'PAUSED')) return;
+    if (submitting.current || readOnly || !existing || (existing.status !== 'ACTIVE' && existing.status !== 'PAUSED')) return;
+    submitting.current = true;
     setSaving(true);
     setFormError(null);
     try {
@@ -306,7 +321,7 @@ export default function ScheduleEdit() {
       await changeScheduleStatus(existing.id, action);
       setNotice('예약 상태가 변경되었습니다.');
       setRefresh(n => n + 1);
-    } catch (err) { setFormError(errorText(err)); } finally { setSaving(false); }
+    } catch (err) { setFormError(errorText(err)); } finally { submitting.current = false; setSaving(false); }
   };
 
   if (loadError) return <div className="p-6"><ErrorState message={loadError} onRetry={() => setRefresh(n => n + 1)} /></div>;
@@ -324,7 +339,7 @@ export default function ScheduleEdit() {
               {existing.status === 'ACTIVE' ? '일시정지' : existing.last_run_at || existing.next_run_at ? '재개' : '활성화'}
             </Button>
           )}
-          <Button loading={saving} onClick={() => void handleSave()}>저장</Button>
+          <Button disabled={readOnly} loading={saving} onClick={() => void handleSave()}>저장</Button>
         </>}
       />
       <div className="p-6 max-w-3xl space-y-5">
@@ -332,21 +347,19 @@ export default function ScheduleEdit() {
         {isNew && <InlineAlert type="info" message="새 예약은 일시정지 상태로 저장되어 바로 실행되지 않습니다. 내용을 확인한 뒤 목록에서 활성화해 주세요. 실행 대상은 선택한 버전으로 고정됩니다." />}
         {notice && <InlineAlert type="info" message={notice} />}
         {formError && <InlineAlert type="error" message={formError} />}
-        <Section title="기본 정보">
-          <Field label="이름"><input aria-label="이름" value={name} onChange={event => setName(event.target.value)} maxLength={255} disabled={readOnly} className={inputClass} /></Field>
-          <Field label="설명"><input aria-label="설명" value={description} onChange={event => setDescription(event.target.value)} disabled={readOnly} className={inputClass} /></Field>
+        <Section title="1. 실행 대상 및 업무 내용">
           <Field label="예약 대상 유형">
             <div className="flex gap-4">
               {SCHEDULE_TARGET_TYPES.map(type => <label key={type} className="flex items-center gap-2 text-sm">
                 <input type="radio" checked={targetType === type} disabled={configLocked || readOnly} onChange={() => {
-                  setTargetType(type); setLogicalTargetId(''); setVersionId('');
+                  setTargetType(type); setLogicalTargetId(''); setVersionId(''); setTargets([]); setVersions([]);
                 }} />{labelScheduleTarget(type)}
               </label>)}
             </div>
           </Field>
           {existing && <div className="text-xs text-slate-600">현재 고정된 버전 ID: <span className="font-mono break-all">{existing.target_id}</span></div>}
           <Field label="대상 선택">
-            <select aria-label="대상 선택" value={logicalTargetId} disabled={configLocked || targetLoading || readOnly} onChange={event => { setLogicalTargetId(event.target.value); setVersionId(''); }} className={inputClass}>
+            <select aria-label="대상 선택" value={logicalTargetId} disabled={configLocked || targetLoading || readOnly} onChange={event => { setLogicalTargetId(event.target.value); setVersionId(''); setVersions([]); }} className={inputClass}>
               <option value="">{existing ? '현재 버전 유지 (대상을 변경하려면 선택)' : '대상을 선택하세요'}</option>
               {targets.map(target => <option key={target.id} value={target.id}>{target.name}</option>)}
             </select>
@@ -354,9 +367,10 @@ export default function ScheduleEdit() {
           <Field label="게시된 버전">
             <select aria-label="게시된 버전" value={versionId} disabled={!logicalTargetId || configLocked || versionLoading || readOnly} onChange={event => setVersionId(event.target.value)} className={inputClass}>
               <option value="">{existing && !logicalTargetId ? '현재 버전 유지' : '실행할 게시 버전을 선택하세요'}</option>
-              {versions.map(version => <option key={version.id} value={version.id}>v{version.version_no} · {version.id.slice(0, 8)}…</option>)}
+              {versions.map(version => <option key={version.id} value={version.id}>버전 v{version.version_no}</option>)}
             </select>
           </Field>
+          <p className="text-xs text-slate-500">게시와 검증이 완료된 버전만 선택할 수 있습니다. 저장한 버전은 이후 새 버전이 게시되어도 자동으로 바뀌지 않습니다.</p>
           {targetError && <InlineAlert type="warning" message={targetError} />}
           {targetType === 'AGENT_VERSION' ? <Field label="에이전트 업무 지시 (최대 4000자)">
             <textarea aria-label="에이전트 업무 지시" value={requestText} disabled={configLocked || readOnly} onChange={event => setRequestText(event.target.value)} rows={3} maxLength={4000} placeholder="예: 반려동물 목록을 조회해 줘. 데이터를 변경하지 마." className={`${inputClass} h-auto py-2`} />
@@ -365,7 +379,7 @@ export default function ScheduleEdit() {
           </Field>}
         </Section>
 
-        <Section title="실행 일정">
+        <Section title="2. 실행 일정">
           <Field label="예약 종류">
             <select aria-label="예약 종류" value={scheduleType} disabled={configLocked || readOnly} onChange={event => setScheduleType(event.target.value as ScheduleType)} className={inputClass}>
               <option value="ONCE">일회성 (ONCE)</option>
@@ -434,13 +448,28 @@ export default function ScheduleEdit() {
               </div>}
             <p className="text-xs text-slate-500 mt-1">저장 표현식: <span className="font-mono">{interval || '간격을 입력해 주세요'}</span></p>
           </Field>}
+          <p className="text-sm text-slate-600">실행 시간대: <span className="font-medium">{timezone || '미지정'}</span> · 고급 설정에서 변경할 수 있습니다.</p>
+        </Section>
+
+        <Section title="3. 예약 이름">
+          <Field label={isNew ? '이름 (선택 입력)' : '이름'}>
+            <input aria-label="이름" value={name} placeholder={isNew ? suggestedName || '대상을 선택하면 이름이 제안됩니다' : undefined} onChange={event => setName(event.target.value)} maxLength={255} disabled={readOnly} className={inputClass} />
+            {isNew && <p className="text-xs text-slate-500 mt-1">비워 두면 선택한 대상 이름을 기준으로 예약 이름을 저장합니다.</p>}
+          </Field>
+          <Field label="설명 (선택 입력)"><input aria-label="설명" value={description} onChange={event => setDescription(event.target.value)} disabled={readOnly} className={inputClass} /></Field>
+        </Section>
+
+        <section className="bg-white rounded-xl border border-slate-200 p-4">
+          <button type="button" aria-expanded={advancedOpen} aria-controls="schedule-advanced-settings" onClick={() => setAdvancedOpen(value => !value)} className="flex w-full items-center justify-between text-left text-sm font-semibold text-slate-800 rounded focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-500">
+            고급 실행 설정 {advancedOpen ? <ChevronUp size={16} aria-hidden="true" /> : <ChevronDown size={16} aria-hidden="true" />}
+          </button>
+          <p className="text-xs text-slate-600 mt-2">시간대: {timezone || '미지정'} · 중복 실행: {labelScheduleOverlap(overlap)} · 놓친 실행: {labelScheduleMisfire(misfire)}{misfire === 'CATCH_UP_LIMITED' ? ` · 최대 ${maxCatchUp}회` : ''}</p>
+          <div id="schedule-advanced-settings" hidden={!advancedOpen} className="mt-4 space-y-4">
+          {advancedOpen && <>
           <Field label="시간대 (IANA)">
             <input aria-label="시간대" value={timezone} disabled={configLocked || readOnly} onChange={event => setTimezone(event.target.value)} placeholder="Asia/Seoul" className={inputClass} />
           </Field>
           <p className="text-xs text-slate-500">시간대는 예약 해석에 사용됩니다. 서버와 브라우저의 시간대가 달라도 입력한 시간대 기준으로 처리합니다.</p>
-        </Section>
-
-        <Section title="실행 정책">
           <Field label="이전 실행이 아직 끝나지 않았을 때">
             <select aria-label="동시 실행 정책" value={overlap} disabled={configLocked || readOnly} onChange={event => setOverlap(event.target.value as ScheduleOverlapPolicy)} className={inputClass}>
               {SCHEDULE_OVERLAP_POLICIES.map(policy => <option key={policy} value={policy}>{labelScheduleOverlap(policy)}</option>)}
@@ -456,7 +485,9 @@ export default function ScheduleEdit() {
           {misfire === 'CATCH_UP_LIMITED' && <Field label="최대 보충 실행 횟수">
             <input aria-label="최대 보충 실행 횟수" type="number" min={1} max={100} value={maxCatchUp} disabled={configLocked || readOnly} onChange={event => setMaxCatchUp(Number(event.target.value))} className={inputClass} />
           </Field>}
-        </Section>
+          </>}
+          </div>
+        </section>
 
         {existing && <Section title="최근 예약 실행 이력">
           <div className="flex flex-wrap items-center justify-between gap-2">

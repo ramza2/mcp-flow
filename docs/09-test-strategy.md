@@ -1068,6 +1068,9 @@ Approval `REJECTED/EXPIRED`를 Execution `REJECTED/EXPIRED` 상태로 직접 매
 
 ## 17. Schedule 시험
 
+- UX-04 (#184): 기본 접힘·이름 제안·SKIP/SKIP/1 기본 payload, 고급 설정 변경 후 접기 보존, 게시/검증 완료 버전 필터 및 명시 pin, 시간대 누락 시 고급 펼침, 저장 중 중복 제출 차단 및 권한 오류 후 자동 활성화 금지, PAUSED 기존 비기본 정책의 메타데이터 PATCH 보존을 검증한다. 기존 Agent/Workflow 반복 예약 계약은 변경하지 않는다.
+
+
 ### Frontend Approvals inbox + decide (phase 1–2)
 
 - `frontend/src/api/approvals.ts`: `GET /approvals`, `GET /approvals/{id}`, `POST /approvals/{id}/decisions` (CSRF; never submit `context_hash`).

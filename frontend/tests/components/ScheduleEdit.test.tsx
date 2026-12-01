@@ -193,10 +193,107 @@ describe('Schedule live management', () => {
     await waitFor(() => expect(within(screen.getByRole('combobox', { name: '게시된 버전' })).getByRole('option', { name: /v3/ })).toBeInTheDocument());
     expect(within(screen.getByRole('combobox', { name: '예약 종류' })).getByRole('option', { name: /CRON/ })).toBeInTheDocument();
     expect(within(screen.getByRole('combobox', { name: '예약 종류' })).getByRole('option', { name: /INTERVAL/ })).toBeInTheDocument();
+    expect(screen.queryByRole('combobox', { name: '동시 실행 정책' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '고급 실행 설정' }));
     const overlap = screen.getByRole('combobox', { name: '동시 실행 정책' });
     const misfire = screen.getByRole('combobox', { name: '미실행 처리 정책' });
     expect(within(overlap).getByRole('option', { name: '이전 실행 취소 요청 후 교체' })).toHaveValue('REPLACE');
     expect(within(misfire).getByRole('option', { name: '놓친 실행을 지정 횟수까지 보충' })).toHaveValue('CATCH_UP_LIMITED');
+  });
+
+
+  async function chooseAgent() {
+    await waitFor(() => expect(screen.getByRole('combobox', { name: '대상 선택' })).toBeEnabled());
+    fireEvent.change(screen.getByRole('combobox', { name: '대상 선택' }), { target: { value: agentId } });
+    await waitFor(() => expect(within(screen.getByRole('combobox', { name: '게시된 버전' })).getByRole('option', { name: /v3/ })).toBeInTheDocument());
+    fireEvent.change(screen.getByRole('combobox', { name: '게시된 버전' }), { target: { value: versionId } });
+    fireEvent.change(screen.getByRole('textbox', { name: '에이전트 업무 지시' }), { target: { value: '조회' } });
+    fireEvent.change(screen.getByLabelText('실행 시각'), { target: { value: '2026-12-10T09:00' } });
+  }
+
+  it('creates with a suggested name and safe defaults without opening advanced settings', async () => {
+    renderWithRouter(<ScheduleEdit />, { path: '/schedules/new', route: '/schedules/new' });
+    await chooseAgent();
+    expect(screen.getByRole('textbox', { name: '이름' })).toHaveAttribute('placeholder', 'Pets Agent 예약');
+    expect(screen.getByRole('button', { name: '고급 실행 설정' })).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByLabelText('시간대')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '저장' }));
+    await waitFor(() => expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({
+      name: 'Pets Agent 예약', target_id: versionId, timezone: 'Asia/Seoul',
+      overlap_policy: 'SKIP', misfire_policy: 'SKIP', max_catch_up: 1,
+    })));
+    expect(mocks.status).not.toHaveBeenCalled();
+  });
+
+  it('keeps advanced edits when collapsed and submits canonical policies', async () => {
+    renderWithRouter(<ScheduleEdit />, { path: '/schedules/new', route: '/schedules/new' });
+    await chooseAgent();
+    const toggle = screen.getByRole('button', { name: '고급 실행 설정' });
+    fireEvent.click(toggle);
+    fireEvent.change(screen.getByLabelText('시간대'), { target: { value: 'UTC' } });
+    fireEvent.change(screen.getByRole('combobox', { name: '동시 실행 정책' }), { target: { value: 'QUEUE' } });
+    fireEvent.change(screen.getByRole('combobox', { name: '미실행 처리 정책' }), { target: { value: 'CATCH_UP_LIMITED' } });
+    fireEvent.change(screen.getByLabelText('최대 보충 실행 횟수'), { target: { value: '3' } });
+    fireEvent.click(toggle);
+    expect(screen.queryByLabelText('시간대')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '저장' }));
+    await waitFor(() => expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({
+      timezone: 'UTC', overlap_policy: 'QUEUE', misfire_policy: 'CATCH_UP_LIMITED', max_catch_up: 3,
+    })));
+  });
+
+  it('does not expose invalid or unpublished versions or submit without an explicit valid pin', async () => {
+    mocks.agentVersions.mockResolvedValue(page([
+      { id: versionId, version_no: 3, status: 'PUBLISHED', validation_status: 'VALID' },
+      { id: 'draft', version_no: 4, status: 'DRAFT', validation_status: 'VALID' },
+      { id: 'invalid', version_no: 5, status: 'PUBLISHED', validation_status: 'INVALID' },
+    ]));
+    renderWithRouter(<ScheduleEdit />, { path: '/schedules/new', route: '/schedules/new' });
+    await chooseAgent();
+    const versions = screen.getByRole('combobox', { name: '게시된 버전' });
+    expect(within(versions).queryByRole('option', { name: /v[45]/ })).not.toBeInTheDocument();
+    fireEvent.change(versions, { target: { value: '' } });
+    fireEvent.click(screen.getByRole('button', { name: '저장' }));
+    expect(screen.getByText(/게시·검증이 완료된 대상 버전을 선택/)).toBeInTheDocument();
+    expect(mocks.create).not.toHaveBeenCalled();
+  });
+
+  it('opens advanced settings when a hidden required timezone is missing', async () => {
+    renderWithRouter(<ScheduleEdit />, { path: '/schedules/new', route: '/schedules/new' });
+    await chooseAgent();
+    const toggle = screen.getByRole('button', { name: '고급 실행 설정' });
+    fireEvent.click(toggle);
+    fireEvent.change(screen.getByLabelText('시간대'), { target: { value: '' } });
+    fireEvent.click(toggle);
+    fireEvent.click(screen.getByRole('button', { name: '저장' }));
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText(/IANA 시간대가 필요합니다/)).toBeInTheDocument();
+    expect(mocks.create).not.toHaveBeenCalled();
+  });
+
+  it('blocks duplicate submits while a create is pending and never activates on failure', async () => {
+    let reject!: (reason: Error) => void;
+    mocks.create.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+    renderWithRouter(<ScheduleEdit />, { path: '/schedules/new', route: '/schedules/new' });
+    await chooseAgent();
+    const save = screen.getByRole('button', { name: '저장' });
+    fireEvent.click(save);
+    fireEvent.click(save);
+    expect(mocks.create).toHaveBeenCalledTimes(1);
+    await act(async () => { reject(new Error('403 권한 없음')); });
+    expect(await screen.findByText('403 권한 없음')).toBeInTheDocument();
+    expect(mocks.status).not.toHaveBeenCalled();
+  });
+
+  it('preserves non-default policies on a paused metadata-only edit with advanced settings closed', async () => {
+    mocks.get.mockResolvedValueOnce({ ...existing, status: 'PAUSED', timezone: 'UTC',
+      overlap_policy: 'QUEUE', misfire_policy: 'CATCH_UP_LIMITED', max_catch_up: 3 });
+    renderWithRouter(<ScheduleEdit />, { path: '/schedules/:id/edit', route: `/schedules/${scheduleId}/edit` });
+    await waitFor(() => expect(screen.getByRole('textbox', { name: '이름' })).toHaveValue('정기 예약'));
+    expect(screen.getByRole('button', { name: '고급 실행 설정' })).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.change(screen.getByRole('textbox', { name: '이름' }), { target: { value: '이름만 수정' } });
+    fireEvent.click(screen.getByRole('button', { name: '저장' }));
+    await waitFor(() => expect(mocks.update).toHaveBeenCalledWith(scheduleId, { name: '이름만 수정' }, 4));
   });
 
   it('creates an actual PAUSED Agent Schedule with the chosen Version ID', async () => {
