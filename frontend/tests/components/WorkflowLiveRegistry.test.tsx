@@ -573,7 +573,9 @@ describe('Workflow real registry — no mock IDs or pretend save', () => {
     await screen.findByRole('button', { name: '시각 편집' });
     await user.click(screen.getByRole('button', { name: '서버 검증' }));
     await waitFor(() => expect(validateWorkflowVersion).toHaveBeenCalledWith(wfId, vId));
-    expect(await screen.findByText(/서버 검증을 통과했습니다/)).toBeInTheDocument();
+    expect(await screen.findByText('서버 검증을 통과했습니다. 검증만으로 게시되거나 실행되지는 않습니다.')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '워크플로 검증 완료' })).toBeInTheDocument();
+    expect(publishWorkflowVersion).not.toHaveBeenCalled();
   });
 
   it('protects PUBLISHED version from PUT /plan and validation writes', async () => {
