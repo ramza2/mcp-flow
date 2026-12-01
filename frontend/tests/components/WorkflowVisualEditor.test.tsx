@@ -113,6 +113,34 @@ describe("Canonical visual workflow editor", () => {
     vi.mocked(getApprovalPolicy).mockResolvedValue(activeApprovalPolicy)
   })
 
+
+  it("prepares the next tool from a selected step without mutating the plan until add", async () => {
+    const user = userEvent.setup()
+    const onChange = vi.fn()
+    const plan = addStepToPlan(basePlan(), "TOOL", toolVersionId)
+    render(<WorkflowVisualEditor plan={plan} readOnly={false} onChange={onChange} />)
+    await user.click(screen.getByRole("button", { name: "목록" }))
+    await user.click(screen.getByRole("button", { name: "도구 실행 1 단계 선택" }))
+    await user.click(screen.getByRole("button", { name: "이 단계 다음에 도구 추가" }))
+    expect(screen.getByLabelText("이전에 실행할 단계 (선택)")).toHaveValue("tool_1")
+    expect(onChange).not.toHaveBeenCalled()
+    await screen.findByRole("option", { name: /날씨 확인/ })
+    await user.selectOptions(screen.getByLabelText("사용할 MCP 도구"), activeTool.id)
+    await user.click(screen.getByRole("button", { name: "도구 단계 추가" }))
+    expect(getVisualSteps(onChange.mock.calls[0][0])?.at(-1)?.depends_on).toEqual(["tool_1"])
+  })
+
+  it("does not offer next-tool editing on an immutable version", async () => {
+    const user = userEvent.setup()
+    const plan = addStepToPlan(basePlan(), "TOOL", toolVersionId)
+    const onChange = vi.fn()
+    render(<WorkflowVisualEditor plan={plan} readOnly={true} onChange={onChange} />)
+    await user.click(screen.getByRole("button", { name: "목록" }))
+    await user.click(screen.getByRole("button", { name: "도구 실행 1 단계 선택" }))
+    expect(screen.queryByRole("button", { name: "이 단계 다음에 도구 추가" })).not.toBeInTheDocument()
+    expect(onChange).not.toHaveBeenCalled()
+  })
+
   it("shows one step-creation section at a time and preserves unfinished selections", async () => {
     const user = userEvent.setup()
     const onChange = vi.fn()

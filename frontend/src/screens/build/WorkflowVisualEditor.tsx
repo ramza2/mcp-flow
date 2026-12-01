@@ -685,6 +685,7 @@ export default function WorkflowVisualEditor({
       <aside className="min-w-0 p-3 xl:p-4 border-b xl:border-b-0 xl:border-r border-slate-200 bg-slate-50 space-y-3 xl:max-h-[min(80vh,920px)] xl:overflow-y-auto" aria-label="단계 추가 및 완료 응답">
         <h2 className="font-semibold text-sm text-slate-800">단계 추가</h2>
         <p className="text-xs text-slate-500">추가할 단계 종류를 선택하세요. 설정은 선택한 종류만 표시됩니다.</p>
+        {!readOnly && steps.length === 0 && <p className="rounded-md border border-indigo-100 bg-indigo-50 p-2 text-xs text-indigo-800">처음이라면 도구를 하나 선택하고 단계 추가를 누르세요. 필요에 따라 조건·합류·승인 단계를 추가할 수 있습니다.</p>}
         <div role="group" aria-label="추가할 단계 종류" className="grid grid-cols-2 gap-1">
           {([
             ["tool", "도구"],
@@ -780,6 +781,7 @@ export default function WorkflowVisualEditor({
             </option>
           ))}
         </select>
+        {steps.length > 0 && <p className="text-xs text-slate-500">선행 단계가 없으면 다른 단계와 독립적으로 실행될 수 있습니다. 순서대로 실행하려면 먼저 실행할 단계를 선택하세요.</p>}
         {selectedPredecessor?.type === "CONDITION" && (
           <>
             <label htmlFor="visual-tool-branch" className="text-xs font-medium text-slate-600 block">
@@ -1083,7 +1085,7 @@ export default function WorkflowVisualEditor({
                 <div className="flex items-start gap-1.5 text-xs text-slate-600">
                   <Link2 size={13} className="shrink-0" />
                   {step.depends_on.length
-                    ? `선행 단계: ${step.depends_on.join(", ")}`
+                    ? `선행 단계: ${step.depends_on.map(id => steps.find(parent => parent.id === id)?.name ?? id).join(", ")}`
                     : "선행 단계 없음 · 병렬 시작 가능"}
                 </div>
               </button>
@@ -1118,6 +1120,14 @@ export default function WorkflowVisualEditor({
                 {STEP_LABELS[active.type] ?? active.type}
               </span>
             </div>
+            {!readOnly && predecessorOptions.some(step => step.id === active.id) && (
+              <button type="button" onClick={() => {
+                setAddSection("tool")
+                setPredecessorId(active.id)
+                setBranchSelection("")
+                setWarning("왼쪽에서 다음 도구를 선택하세요. 단계 추가를 누르기 전까지 계획은 변경되지 않습니다.")
+              }} className="w-full rounded-md border border-indigo-200 bg-indigo-50 px-3 py-2 text-sm text-indigo-800 hover:bg-indigo-100">이 단계 다음에 도구 추가</button>
+            )}
             <label
               htmlFor="visual-step-name"
               className="block text-xs text-slate-600"

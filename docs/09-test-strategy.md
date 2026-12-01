@@ -2132,3 +2132,8 @@ environment-specific inventory.
 - Docker 배포/backup/restore 검증
 
 새 enum이나 상태가 필요해지면 Test를 변경하기 전에 `04`/`05` 설계 변경부터 수행한다.
+
+
+### UX-05A 작성 흐름 회귀
+
+WorkflowLiveRegistry 및 WorkflowVisualEditor 테스트로 신규 안내와 중복 등록 차단, 미저장 변경 폐기 확인 및 취소, 불일치 VALID 보고서 성공 표시 금지, 선택 단계 다음 도구 추가 준비 시 Plan 무변경 및 명시 추가 후 선행 관계, immutable 버전 편집 차단을 검증한다. 실행 엔진 및 API 계약은 변경하지 않는다.
