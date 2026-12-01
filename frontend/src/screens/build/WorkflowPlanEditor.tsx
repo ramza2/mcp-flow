@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { ArrowLeft, CheckCircle, Save, ShieldCheck } from 'lucide-react';
 import PageHeader from '../../components/ui/PageHeader';
 import Button from '../../components/ui/Button';
+import { ConfirmDialog } from '../../components/ui/Dialog';
 import { ErrorState, InlineAlert, LoadingSkeleton } from '../../components/ui/EmptyState';
 import { getWorkflow, getWorkflowVersion, saveWorkflowPlan, validateWorkflowVersion, type WorkflowDto, type WorkflowVersionDto } from '../../api/workflows';
 import { isAbortError, isApiError } from '../../api/client';
@@ -22,6 +23,8 @@ export default function WorkflowPlanEditor() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [validating, setValidating] = useState(false);
+  const inFlight = useRef(false);
+  const [leaveOpen, setLeaveOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [mode, setMode] = useState<'visual' | 'json'>('visual');
@@ -62,6 +65,15 @@ export default function WorkflowPlanEditor() {
     } catch { return null; }
   })();
 
+  const stepCount = Array.isArray(visualPlan?.steps) ? visualPlan.steps.length : null;
+  const busy = saving || validating;
+  const nextAction = readOnly ? '이 버전은 조회 전용입니다. 수정하려면 상세 화면에서 새 초안을 생성하세요.'
+    : !visualPlan ? '고급 JSON에서 계획 형식을 수정하세요.'
+    : stepCount === 0 ? '왼쪽에서 사용할 도구를 선택해 첫 실행 단계를 추가하세요.'
+    : dirty ? '변경 내용을 초안 저장한 뒤 서버 검증을 실행하세요.'
+    : currentValidation ? '현재 저장본은 검증되었습니다. 상세 화면에서 게시 여부를 결정하세요.'
+    : '서버 검증을 실행하고 보고서에서 오류를 확인하세요.';
+
   const parsePlan = (): Record<string, JsonValue> | null => {
     try {
       const parsed: unknown = JSON.parse(source);
@@ -77,11 +89,12 @@ export default function WorkflowPlanEditor() {
   };
 
   const save = async () => {
-    if (!workflowId || !versionId || readOnly || saving || validating) return;
+    if (!workflowId || !versionId || readOnly || inFlight.current || saving || validating) return;
     setError(null);
     setSuccess(null);
     const plan = parsePlan();
     if (!plan) return;
+    inFlight.current = true;
     setSaving(true);
     try {
       // Preflight detects most stale-tab overwrites. The current API does not
@@ -99,13 +112,14 @@ export default function WorkflowPlanEditor() {
       setSuccess('초안을 서버에 저장했습니다. 저장 후 검증 상태는 미검증(INVALID)으로 초기화됩니다.');
     } catch (err) {
       setError(isApiError(err) ? err.message : '실행 계획 저장에 실패했습니다.');
-    } finally { setSaving(false); }
+    } finally { inFlight.current = false; setSaving(false); }
   };
 
   const validate = async () => {
-    if (!workflowId || !versionId || readOnly || dirty || saving || validating) return;
+    if (!workflowId || !versionId || readOnly || dirty || inFlight.current || saving || validating) return;
     setError(null);
     setSuccess(null);
+    inFlight.current = true;
     setValidating(true);
     try {
       const latest = await getWorkflowVersion(workflowId, versionId);
@@ -114,15 +128,21 @@ export default function WorkflowPlanEditor() {
         return;
       }
       const result = await validateWorkflowVersion(workflowId, versionId);
-      setVersion(prev => prev ? { ...prev, validation_status: result.validation_status, validation_report: result.validation_report, content_hash: result.content_hash } : prev);
-      if (result.validation_status === 'VALID') {
+      if (result.content_hash !== latest.content_hash) {
+        setError('검증 결과가 현재 저장본과 일치하지 않습니다. 상세 화면에서 최신 상태를 확인하세요.');
+        return;
+      }
+      setVersion(prev => prev ? { ...prev, validation_status: result.validation_status, validation_report: result.validation_report } : prev);
+      if (result.content_hash === latest.content_hash && isCurrentWorkflowValidation(result.validation_status, result.validation_report, result.content_hash)) {
         setSuccess('서버 검증을 통과했습니다. 검증만으로 게시되거나 실행되지는 않습니다.');
+      } else if (result.validation_status === 'VALID') {
+        setError('검증 결과가 현재 저장본과 일치하지 않거나 보고서가 누락되었습니다. 상세 화면에서 최신 상태를 확인하세요.');
       } else {
         setError('서버 검증에 실패했습니다. 아래 검증 보고서를 확인하고 수정하세요.');
       }
     } catch (err) {
       setError(isApiError(err) ? err.message : '실행 계획 검증에 실패했습니다.');
-    } finally { setValidating(false); }
+    } finally { inFlight.current = false; setValidating(false); }
   };
 
   if (loading) return <div className="p-6"><LoadingSkeleton rows={6} /></div>;
@@ -140,7 +160,7 @@ export default function WorkflowPlanEditor() {
         description={`버전 상태: ${labelWorkflowVersionStatus(version.status)} · 서버 검증: ${dirty ? '미저장 변경 사항' : currentValidation ? '통과' : '검증 필요'}`}
         actions={(
           <div className="flex gap-2">
-            <Button variant="outline" icon={<ArrowLeft size={13} />} onClick={() => navigate(`/workflows/${workflowId}`)}>상세로</Button>
+            <Button variant="outline" icon={<ArrowLeft size={13} />} disabled={busy} onClick={() => { if (dirty && !readOnly) setLeaveOpen(true); else navigate(`/workflows/${workflowId}`); }}>상세로</Button>
             {!readOnly && <>
               <Button variant="outline" icon={<ShieldCheck size={13} />} disabled={dirty || saving || validating} loading={validating} onClick={() => { void validate(); }}>서버 검증</Button>
               <Button icon={<Save size={13} />} disabled={!dirty || saving || validating} loading={saving} onClick={() => { void save(); }}>초안 저장</Button>
@@ -154,6 +174,13 @@ export default function WorkflowPlanEditor() {
         <InlineAlert type="info" message="실제 서버 Execution Plan v1입니다. 시각 편집은 지원되는 필드만 변경하고, 고급 JSON에서는 전체 계획을 편집할 수 있습니다. 비밀번호·토큰 등 비밀값은 직접 입력하지 마세요(SECRET_REF 사용)." />
         {readOnly && <InlineAlert type="warning" message="게시되었거나 폐기된 버전은 변경할 수 없습니다. 새 초안 버전을 생성하세요." />}
         {dirty && <InlineAlert type="warning" message="저장되지 않은 변경 사항이 있습니다. 서버 검증 전에 먼저 초안을 저장하세요." />}
+        <section aria-label="초안 작성 안내" className="rounded-xl border border-slate-200 bg-white p-4 space-y-2">
+          <h2 className="text-sm font-semibold text-slate-800">{readOnly ? "실행 계획 조회" : "초안 작성 순서"}</h2>
+          <p className="text-xs text-slate-600">도구·연결·입력값 설정 → 완료 응답 확인 → 초안 저장 → 서버 검증</p>
+          <p className="text-xs text-slate-600">실행 단계: {stepCount === null ? "확인 불가" : `${stepCount}개`} · {dirty ? "미저장" : "저장본"} · {dirty || !currentValidation ? "검증 필요" : "현재 저장본 검증 통과"}</p>
+          <p className="text-sm font-medium text-indigo-800" data-testid="workflow-editor-next-action">{nextAction}</p>
+          <p className="text-xs text-slate-500">위 안내는 편집 상태를 설명합니다. 실제 게시·실행 가능 여부는 서버의 검증 및 권한 정책에 따릅니다.</p>
+        </section>
         <div className="flex gap-2" role="group" aria-label="편집 방식">
           <button type="button" aria-pressed={mode === 'visual'} className={`rounded-md border px-3 py-2 text-sm ${mode === 'visual' ? 'bg-indigo-50 border-indigo-500 text-indigo-700' : 'border-slate-300'}`} onClick={() => setMode('visual')}>시각 편집</button>
           <button type="button" aria-pressed={mode === 'json'} className={`rounded-md border px-3 py-2 text-sm ${mode === 'json' ? 'bg-indigo-50 border-indigo-500 text-indigo-700' : 'border-slate-300'}`} onClick={() => setMode('json')}>고급 JSON</button>
@@ -180,6 +207,7 @@ export default function WorkflowPlanEditor() {
           />
         )}
       </div>
+      <ConfirmDialog open={leaveOpen} onClose={() => setLeaveOpen(false)} onConfirm={() => { setLeaveOpen(false); navigate(`/workflows/${workflowId}`); }} title="저장하지 않고 나갈까요?" description="현재 편집 화면의 미저장 변경만 폐기됩니다. 서버에 저장된 초안은 변경되지 않습니다." confirmLabel="변경 폐기 후 이동" />
     </div>
   );
 }

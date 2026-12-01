@@ -64,7 +64,7 @@ describe('Workflow real registry — no mock IDs or pretend save', () => {
     vi.mocked(saveWorkflowPlan).mockResolvedValue(version);
     vi.mocked(validateWorkflowVersion).mockResolvedValue({
       id: vId, workflow_id: wfId, version_no: 1, status: 'DRAFT',
-      validation_status: 'VALID', validation_report: null, content_hash: 'hash',
+      validation_status: 'VALID', validation_report: { valid: true, content_hash: 'hash' }, content_hash: 'hash',
     });
     vi.mocked(createWorkflowVersion).mockResolvedValue(version);
     vi.mocked(createWorkflow).mockResolvedValue(workflow);
@@ -424,6 +424,80 @@ describe('Workflow real registry — no mock IDs or pretend save', () => {
     }));
   });
 
+
+  it('shows a creation guide and prevents duplicate registration while pending', async () => {
+    let reject!: (reason: Error) => void;
+    vi.mocked(createWorkflow).mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+    renderWithRouter(<WorkflowNew />, { path: '/workflows/new', route: '/workflows/new' });
+    expect(screen.getByRole('region', { name: '워크플로 만들기 순서' })).toBeInTheDocument();
+    fireEvent.change(screen.getByRole('textbox', { name: '이름 (필수)' }), { target: { value: '업무 자동화' } });
+    const form = screen.getByRole('button', { name: '워크플로 등록' }).closest('form')!;
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+    expect(createWorkflow).toHaveBeenCalledTimes(1);
+    reject(new Error('fixture'));
+    expect(await screen.findByText('워크플로 등록에 실패했습니다.')).toBeInTheDocument();
+    expect(createWorkflowVersion).not.toHaveBeenCalled();
+  });
+
+  it('guides an empty draft and confirms discarding unsaved changes via the detail button', async () => {
+    const user = userEvent.setup();
+    const { router } = renderWithRouter(<WorkflowPlanEditor />, {
+      route: `/workflows/${wfId}/versions/${vId}/edit`,
+      routes: [
+        { path: '/workflows/:workflowId/versions/:versionId/edit', element: <WorkflowPlanEditor /> },
+        { path: '/workflows/:workflowId', element: <div>상세 화면</div> },
+      ],
+    });
+    expect(await screen.findByTestId('workflow-editor-next-action')).toHaveTextContent('첫 실행 단계');
+    await user.click(screen.getByRole('button', { name: '고급 JSON' }));
+    fireEvent.change(screen.getByRole('textbox', { name: '실행 계획 JSON' }), { target: { value: '{invalid' } });
+    expect(screen.getByTestId('workflow-editor-next-action')).toHaveTextContent('고급 JSON');
+    await user.click(screen.getByRole('button', { name: '상세로' }));
+    expect(screen.getByRole('heading', { name: '저장하지 않고 나갈까요?' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '취소' }));
+    expect(screen.getByRole('textbox', { name: '실행 계획 JSON' })).toHaveValue('{invalid');
+    await user.click(screen.getByRole('button', { name: '상세로' }));
+    await user.click(screen.getByRole('button', { name: '변경 폐기 후 이동' }));
+    expect(router.state.location.pathname).toBe(`/workflows/${wfId}`);
+    expect(saveWorkflowPlan).not.toHaveBeenCalled();
+    expect(validateWorkflowVersion).not.toHaveBeenCalled();
+  });
+
+  it('does not claim validation success when the server returns VALID without a matching report', async () => {
+    vi.mocked(validateWorkflowVersion).mockResolvedValueOnce({
+      id: vId, workflow_id: wfId, version_no: 1, status: 'DRAFT',
+      validation_status: 'VALID', validation_report: null, content_hash: 'hash',
+    });
+    renderWithRouter(<WorkflowPlanEditor />, {
+      path: '/workflows/:workflowId/versions/:versionId/edit',
+      route: `/workflows/${wfId}/versions/${vId}/edit`,
+    });
+    fireEvent.click(await screen.findByRole('button', { name: '서버 검증' }));
+    expect(await screen.findByText(/검증 결과가 현재 저장본과 일치하지 않거나/)).toBeInTheDocument();
+    expect(screen.queryByText(/서버 검증을 통과했습니다/)).not.toBeInTheDocument();
+    expect(publishWorkflowVersion).not.toHaveBeenCalled();
+  });
+
+  it('does not adopt a changed validation hash or overwrite a stale plan', async () => {
+    vi.mocked(validateWorkflowVersion).mockResolvedValueOnce({
+      id: vId, workflow_id: wfId, version_no: 1, status: 'DRAFT',
+      validation_status: 'VALID', validation_report: { valid: true, content_hash: 'new-hash' }, content_hash: 'new-hash',
+    });
+    renderWithRouter(<WorkflowPlanEditor />, {
+      path: '/workflows/:workflowId/versions/:versionId/edit',
+      route: `/workflows/${wfId}/versions/${vId}/edit`,
+    });
+    fireEvent.click(await screen.findByRole('button', { name: '서버 검증' }));
+    expect(await screen.findByText(/검증 결과가 현재 저장본과 일치하지 않습니다/)).toBeInTheDocument();
+    vi.mocked(getWorkflowVersion).mockResolvedValueOnce({ ...version, content_hash: 'new-hash' });
+    fireEvent.click(screen.getByRole('button', { name: '고급 JSON' }));
+    fireEvent.change(screen.getByRole('textbox', { name: '실행 계획 JSON' }), { target: { value: JSON.stringify({ ...version.plan_definition, goal: 'edited' }) } });
+    fireEvent.click(screen.getByRole('button', { name: '초안 저장' }));
+    expect(await screen.findByText(/다른 곳에서 버전이 변경되었거나 게시되었습니다/)).toBeInTheDocument();
+    expect(saveWorkflowPlan).not.toHaveBeenCalled();
+  });
+
   it('saves JSON to exact DRAFT version, blocks validation while dirty', async () => {
     const user = userEvent.setup();
     renderWithRouter(<WorkflowPlanEditor />, {
@@ -499,7 +573,9 @@ describe('Workflow real registry — no mock IDs or pretend save', () => {
     await screen.findByRole('button', { name: '시각 편집' });
     await user.click(screen.getByRole('button', { name: '서버 검증' }));
     await waitFor(() => expect(validateWorkflowVersion).toHaveBeenCalledWith(wfId, vId));
-    expect(await screen.findByText(/서버 검증을 통과했습니다/)).toBeInTheDocument();
+    expect(await screen.findByText('서버 검증을 통과했습니다. 검증만으로 게시되거나 실행되지는 않습니다.')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: '워크플로 검증 완료' })).toBeInTheDocument();
+    expect(publishWorkflowVersion).not.toHaveBeenCalled();
   });
 
   it('protects PUBLISHED version from PUT /plan and validation writes', async () => {
