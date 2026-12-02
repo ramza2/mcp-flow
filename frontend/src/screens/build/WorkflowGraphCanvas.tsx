@@ -16,6 +16,7 @@ import {
 import "@xyflow/react/dist/style.css"
 import {
   branchConditionSources,
+  disconnectionProblem,
   layoutGraphSteps,
   simpleBranchWhen,
   type GraphStep,
@@ -146,7 +147,7 @@ export default function WorkflowGraphCanvas({
           id: `dep:${source}:${step.id}`,
           source,
           target: step.id,
-          deletable: !readOnly,
+          deletable: !readOnly && disconnectionProblem(steps, source, step.id) === null,
           type: "smoothstep",
           animated: false,
           label: branches.get(step.id)?.source.id === source
