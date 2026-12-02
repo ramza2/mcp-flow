@@ -444,7 +444,7 @@ export function addGuidedForEachLoop(plan: Plan, options: {
 function LoopLimitEditor({ value, cap, onApply }: { value: number; cap: number; onApply: (value: number) => void }) {
   const [draft, setDraft] = useState(String(value))
   const number = Number(draft)
-  const valid = /^\\d+$/.test(draft) && Number.isInteger(number) && number >= 1 && number <= cap
+  const valid = /^\d+$/.test(draft) && Number.isInteger(number) && number >= 1 && number <= cap
   return <div className="space-y-1">
     <label htmlFor="visual-loop-limit-edit" className="block text-xs text-slate-700">최대 반복 횟수 변경</label>
     <input id="visual-loop-limit-edit" type="number" min={1} max={cap} value={draft}
@@ -616,7 +616,7 @@ export default function WorkflowVisualEditor({
   })
   const loopOptions = selectedTool?.current_version_id ? {
     toolVersionId: selectedTool.current_version_id, toolName: selectedTool.display_name || selectedTool.remote_name,
-    inputName: loopInputName.trim(), itemArgument: loopArgument.trim(), maxIterations: /^\\d+$/.test(loopLimit) ? Number(loopLimit) : 0,
+    inputName: loopInputName.trim(), itemArgument: loopArgument.trim(), maxIterations: /^\d+$/.test(loopLimit) ? Number(loopLimit) : 0,
     createInput: loopNewInput,
   } : null
   const loopCandidate = !readOnly && !toolLoading && selectedTool?.status === "ACTIVE" && loopOptions
