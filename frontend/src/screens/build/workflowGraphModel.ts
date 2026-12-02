@@ -114,10 +114,8 @@ export function connectionProblem(
   if (!source || !target) return "연결할 단계가 존재하지 않습니다."
   if (sourceId === targetId)
     return "자기 자신을 선행 단계로 연결할 수 없습니다."
-  const loopScoped = loopProtectedStepIds(steps)
-  if (loopScoped.has(sourceId) || loopScoped.has(targetId)) {
-    return "LOOP 범위 및 본문 연결은 고급 JSON에서 설정하세요."
-  }
+  const loopProblem = loopLinkProblem(steps, sourceId, targetId)
+  if (loopProblem) return loopProblem
   if (target.depends_on.includes(sourceId)) return "이미 존재하는 연결입니다."
   if (target.type === "TOOL" && target.depends_on.length > 0) {
     return "도구 단계의 다중 선행 단계는 지원하지 않습니다. JOIN 단계를 사용하세요."
@@ -135,7 +133,43 @@ export function connectionProblem(
   return null
 }
 
-/** The graph cannot safely change LOOP parent links or body-template scope. */
+/** A flat top-level LOOP may feed an ordinary downstream step. Parent inputs and body links stay protected. */
+export function canBeVisualPredecessor(steps: GraphStep[], id: string): boolean {
+  const step = steps.find(item => item.id === id)
+  if (!step) return false
+  if (!loopProtectedStepIds(steps).has(id)) return true
+  if (step.type !== "LOOP" || steps.filter(item => item.type === "LOOP").length !== 1) return false
+  const cfg = plainObject(step.config)
+  const body = cfg?.body_step_ids
+  if (!cfg || !["FOR_EACH", "WHILE"].includes(String(cfg.mode)) ||
+      !Array.isArray(body) || body.length === 0 || new Set(body).size !== body.length ||
+      !body.every(item => typeof item === "string" && item !== id &&
+        steps.some(s => s.id === item && ["TOOL", "CONDITION", "JOIN"].includes(s.type) &&
+          s.depends_on.every(dep => dep === id || body.includes(dep))))) return false
+  return true
+}
+
+function loopLinkProblem(steps: GraphStep[], sourceId: string, targetId: string): string | null {
+  if (!canBeVisualPredecessor(steps, sourceId) || loopProtectedStepIds(steps).has(targetId))
+    return "LOOP 범위 및 본문 연결을 보호합니다. 고급 JSON에서 확인하세요."
+  return null
+}
+
+/** A single shared guard drives UI affordances and actual deletion. */
+export function disconnectionProblem(steps: GraphStep[], sourceId: string, targetId: string): string | null {
+  const target = steps.find(step => step.id === targetId)
+  if (!target?.depends_on.includes(sourceId)) return "존재하지 않는 연결입니다."
+  const loopProblem = loopLinkProblem(steps, sourceId, targetId)
+  if (loopProblem) return loopProblem
+  if (wouldBreakStepOutputAncestry(steps, sourceId, targetId))
+    return "STEP_OUTPUT 참조에 필요한 선행 연결을 보호합니다."
+  // The final JOIN dependency is mandatory.
+  if (target.type === "JOIN" && target.depends_on.length === 1)
+    return "합류 단계에는 선행 단계가 한 개 이상 필요합니다."
+  return null
+}
+
+/** LOOP parent and body scope remain protected for editing operations other than allowed outgoing links. */
 export function loopProtectedStepIds(steps: GraphStep[]): Set<string> {
   const protectedIds = new Set<string>()
   for (const step of steps) {
@@ -195,11 +229,12 @@ export function wouldBreakStepOutputAncestry(
   return steps.some((step) => {
     const sources = new Set<string>()
     stepOutputSources({ config: step.config, when: step.when }, sources)
-    return [...sources].some(
-      (id) =>
-        isAncestor(steps, step.id, id) &&
-        !isAncestor(after, step.id, id),
-    )
+    const owner = steps.find(parent => parent.type === "LOOP" &&
+      Array.isArray(plainObject(parent.config)?.body_step_ids) &&
+      (plainObject(parent.config)?.body_step_ids as unknown[]).includes(step.id))
+    const reachable = (graph: GraphStep[], id: string) => isAncestor(graph, step.id, id) ||
+      (owner !== undefined && isAncestor(graph, owner.id, id))
+    return [...sources].some(id => reachable(steps, id) && !reachable(after, id))
   })
 }
 

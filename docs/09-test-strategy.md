@@ -2147,3 +2147,8 @@ WorkflowLiveRegistry 및 WorkflowVisualEditor 테스트로 신규 안내와 중�
 ### UX-05C1 반복 작성 회귀
 
 FOR_EACH 신규 부모 및 본문 canonical 구조, 입력 정의 보존·충돌·secret·필수 배열 제약, max_steps/max_loop_iterations 제한, 기존 LOOP 중복 생성 거부, 명시 클릭만 변경, 기존 LOOP 횟수 편집 범위, 게시 버전 조회 보호를 WorkflowVisualEditor 회귀 테스트로 확인한다. 서버 실행 및 배포는 별도 검증한다.
+
+
+### UX-05C2 조건 및 연결 회귀
+
+스칼라 비교의 명시 적용·숫자 범위 오류·타입 보존, JOIN 선행 및 정책 명시 생성, LOOP 부모 후속 단계 연결과 본문 보호, 기존 STEP_OUTPUT 연결 제한 사전 비활성화, 기존 복합 조건 보존을 검증한다. 서버 검증 및 실제 실행은 별도 수행한다.

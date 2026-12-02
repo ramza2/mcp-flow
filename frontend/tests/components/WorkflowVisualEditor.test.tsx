@@ -16,6 +16,8 @@ import WorkflowVisualEditor, {
 } from "@/screens/build/WorkflowVisualEditor"
 import {
   branchConditionSources,
+  connectionProblem,
+  disconnectionProblem,
   simpleBranchWhen,
 } from "@/screens/build/workflowGraphModel"
 import { getToolVersion, listMCPTools } from "@/api/mcp"
@@ -217,6 +219,95 @@ describe("Canonical visual workflow editor", () => {
     expect(screen.getByRole("region", { name: "반복 실행 설정" })).toHaveTextContent("최대 반복 횟수: 3")
     expect(screen.queryByRole("button", { name: "반복 횟수 적용" })).not.toBeInTheDocument()
     expect(onChange).not.toHaveBeenCalled()
+  })
+
+
+  it("applies typed comparisons explicitly and rejects unsafe numeric literals", async () => {
+    const user = userEvent.setup()
+    const base: Plan = { ...basePlan(), inputs: { count: { type: "number", required: true, secret: false } } }
+    const plan = addConditionStepToPlan(base, "input:count")
+    const onChange = vi.fn()
+    const { rerender } = render(<WorkflowVisualEditor plan={plan} readOnly={false} onChange={onChange} />)
+    await user.click(screen.getByRole("button", { name: "목록" }))
+    await user.click(screen.getByRole("button", { name: "조건 분기 1 단계 선택" }))
+    await user.selectOptions(screen.getByLabelText("판단 방법"), "gte")
+    await user.selectOptions(screen.getByLabelText("비교값 타입"), "number")
+    const value = screen.getByLabelText("비교할 숫자")
+    for (const invalid of ["", "1e999", "9007199254740992", "true"]) {
+      fireEvent.change(value, { target: { value: invalid } })
+      expect(screen.getByRole("button", { name: "조건 적용" })).toBeDisabled()
+    }
+    fireEvent.change(value, { target: { value: "3.5" } })
+    const path = screen.getByLabelText("데이터 경로 (JSON Pointer)")
+    for (const invalid of ["/other", "/count/", "/count//x", "/count/#", "/count/~2"]) {
+      fireEvent.change(path, { target: { value: invalid } })
+      expect(screen.getByRole("button", { name: "조건 적용" })).toBeDisabled()
+    }
+    fireEvent.change(path, { target: { value: "/count" } })
+    expect(screen.getByRole("button", { name: "조건 적용" })).toBeEnabled()
+    expect(onChange).not.toHaveBeenCalled()
+    await user.click(screen.getByRole("button", { name: "조건 적용" }))
+    const current = onChange.mock.lastCall?.[0] as Plan
+    expect(getVisualSteps(current)?.[0].config).toEqual({ predicate: { op: "gte", left: { kind: "PLAN_INPUT", path: "/count" }, right: { kind: "LITERAL", value: 3.5 } } })
+    rerender(<WorkflowVisualEditor plan={current} readOnly={false} onChange={onChange} />)
+    await user.selectOptions(screen.getByLabelText("판단 방법"), "eq")
+    await user.selectOptions(screen.getByLabelText("비교값 타입"), "boolean")
+    await user.selectOptions(screen.getByLabelText("비교할 참/거짓"), "false")
+    expect(onChange).toHaveBeenCalledTimes(1)
+    await user.click(screen.getByRole("button", { name: "조건 적용" }))
+    expect(getVisualSteps(onChange.mock.lastCall?.[0] as Plan)?.[0].config).toMatchObject({ predicate: { op: "eq", right: { kind: "LITERAL", value: false } } })
+  })
+
+  it("adds JOIN with explicit parents and policy in one local mutation", async () => {
+    const user = userEvent.setup()
+    const plan = addStepToPlan(addStepToPlan(basePlan(), "TOOL", toolVersionId), "TOOL", toolVersionId)
+    const onChange = vi.fn()
+    render(<WorkflowVisualEditor plan={plan} readOnly={false} onChange={onChange} />)
+    await user.click(screen.getByRole("button", { name: "합류" }))
+    const add = screen.getByRole("button", { name: "합류 단계 추가" })
+    expect(add).toBeDisabled()
+    await user.click(screen.getByRole("checkbox", { name: "합류 선행: 도구 실행 1 (tool_1)" }))
+    await user.click(screen.getByRole("checkbox", { name: "합류 선행: 도구 실행 2 (tool_2)" }))
+    await user.selectOptions(screen.getByLabelText("새 합류 정책"), "ALL_COMPLETE")
+    expect(onChange).not.toHaveBeenCalled()
+    await user.click(add)
+    const next = onChange.mock.lastCall?.[0] as Plan
+    expect(getVisualSteps(next)?.at(-1)).toMatchObject({ type: "JOIN", depends_on: ["tool_1", "tool_2"], config: { policy: "ALL_COMPLETE" } })
+    expect(getVisualSteps(next)?.slice(0, 2)).toEqual(getVisualSteps(plan))
+    expect(next.completion).toEqual(plan.completion)
+  })
+
+  it("allows only the flat LOOP parent's outgoing connection and protects body links", async () => {
+    const user = userEvent.setup()
+    const loop = addGuidedForEachLoop(basePlan(), { toolVersionId, toolName: "날씨", inputName: "items", itemArgument: "item", maxIterations: 3, createInput: true })
+    const plan = addGuidedToolStepToPlan(loop, toolVersionId, "loop_1")
+    const steps = getVisualSteps(plan)!
+    expect(steps).toHaveLength(3)
+    expect(steps[2].depends_on).toEqual(["loop_1"])
+    expect(connectionProblem(steps, "loop_1_body", steps[2].id)).toMatch(/LOOP/)
+    expect(connectionProblem(steps, steps[2].id, "loop_1")).toMatch(/LOOP/)
+    expect(disconnectionProblem(steps, "loop_1", "loop_1_body")).toMatch(/LOOP/)
+    expect(disconnectionProblem(steps, "loop_1", steps[2].id)).toBeNull()
+    const onChange = vi.fn()
+    render(<WorkflowVisualEditor plan={plan} readOnly={false} onChange={onChange} />)
+    await user.click(screen.getByRole("button", { name: "목록" }))
+    await user.click(screen.getByRole("button", { name: "날씨 반복 실행 단계 선택" }))
+    const group = within(screen.getByRole("group", { name: "선행 단계 선택" }))
+    expect(group.getByRole("checkbox", { name: "목록 반복 1 (loop_1)" })).toBeDisabled()
+    expect(group.getByRole("checkbox", { name: "목록 반복 1 (loop_1)" })).toBeChecked()
+    expect(onChange).not.toHaveBeenCalled()
+  })
+
+  it("protects the last JOIN link and inherited LOOP body upstream references", () => {
+    const steps = [
+      { id: "a", name: "A", type: "TOOL", depends_on: [] },
+      { id: "b", name: "B", type: "TOOL", depends_on: ["a"] },
+      { id: "join", name: "Join", type: "JOIN", depends_on: ["b"] },
+      { id: "loop", name: "Loop", type: "LOOP", depends_on: ["b"], config: { mode: "FOR_EACH", body_step_ids: ["inside"] } },
+      { id: "inside", name: "Body", type: "TOOL", depends_on: [], config: { bindings: { item: { kind: "STEP_OUTPUT", step_id: "a", path: "/x" } } } },
+    ]
+    expect(disconnectionProblem(steps, "a", "b")).toMatch(/STEP_OUTPUT/)
+    expect(disconnectionProblem(steps, "b", "join")).toMatch(/한 개 이상/)
   })
 
   it("shows exact pinned schema fields without adding defaults or modifying the plan", async () => {
@@ -488,15 +579,15 @@ describe("Canonical visual workflow editor", () => {
     expect(conditionId).toBe("condition_1")
     rerender(<WorkflowVisualEditor plan={current} readOnly={false} onChange={onChange} />)
     await user.selectOptions(screen.getByLabelText("판단 방법"), "eq")
-    current = onChange.mock.lastCall?.[0] as Plan
-    rerender(<WorkflowVisualEditor plan={current} readOnly={false} onChange={onChange} />)
     fireEvent.change(screen.getByLabelText("비교할 문자열"), { target: { value: "ready" } })
+    await user.click(screen.getByRole("button", { name: "조건 적용" }))
     current = onChange.mock.lastCall?.[0] as Plan
     rerender(<WorkflowVisualEditor plan={current} readOnly={false} onChange={onChange} />)
     expect(getVisualSteps(current)?.[0].config).toEqual({
       predicate: { op: "eq", left: { kind: "PLAN_INPUT", path: "/topic" }, right: { kind: "LITERAL", value: "ready" } },
     })
     fireEvent.change(screen.getByLabelText("데이터 경로 (JSON Pointer)"), { target: { value: "/topic/status" } })
+    await user.click(screen.getByRole("button", { name: "조건 적용" }))
     current = onChange.mock.lastCall?.[0] as Plan
     expect(current.marker).toEqual(plan.marker)
     expect(getVisualSteps(current)?.[0].when).toBeNull()
@@ -505,7 +596,7 @@ describe("Canonical visual workflow editor", () => {
     })
   })
 
-  it("never rewrites complex or typed CONDITION predicates from visual controls", async () => {
+  it("preserves complex predicates and displays scalar numeric predicates without implicit edits", async () => {
     const user = userEvent.setup()
     const onChange = vi.fn()
     const plan: Plan = {
@@ -521,7 +612,8 @@ describe("Canonical visual workflow editor", () => {
     expect(screen.getByText(/복합 조건식·특수 바인딩/)).toBeInTheDocument()
     expect(screen.queryByLabelText("판단 방법")).not.toBeInTheDocument()
     await user.click(screen.getByRole("button", { name: "숫자 단계 선택" }))
-    expect(screen.getByText(/복합 조건식·특수 바인딩/)).toBeInTheDocument()
+    expect(screen.getByLabelText("비교값 타입")).toHaveValue("number")
+    expect(screen.getByLabelText("비교할 숫자")).toHaveValue("2")
     expect(onChange).not.toHaveBeenCalled()
   })
 
@@ -901,13 +993,11 @@ describe("Canonical visual workflow editor", () => {
     await user.click(screen.getByRole("button", { name: "둘째 단계 단계 선택" }))
 
     const dependencies = within(screen.getByRole("group", { name: "선행 단계 선택" }))
-    await user.click(dependencies.getByRole("checkbox", { name: "셋째 단계 (c)" }))
+    expect(dependencies.getByRole("checkbox", { name: "셋째 단계 (c)" })).toBeDisabled()
+    expect(dependencies.getByText(/다중 선행/)).toBeInTheDocument()
+    expect(dependencies.getByRole("checkbox", { name: "첫 단계 (a)" })).toBeDisabled()
+    expect(dependencies.getByText(/STEP_OUTPUT/)).toBeInTheDocument()
     expect(onChange).not.toHaveBeenCalled()
-    expect(screen.getByRole("status")).toHaveTextContent(/다중 선행/)
-
-    await user.click(dependencies.getByRole("checkbox", { name: "첫 단계 (a)" }))
-    expect(onChange).not.toHaveBeenCalled()
-    expect(screen.getByRole("status")).toHaveTextContent(/STEP_OUTPUT/)
   })
 
   it("shows canonical branch nodes in graph mode without modifying the Plan", async () => {
@@ -1038,9 +1128,9 @@ describe("Canonical visual workflow editor", () => {
     await user.click(screen.getByRole("button", { name: "기본 단계 선택" }))
     expect(screen.getByLabelText("조건 결과")).toHaveValue("false")
     const dependencies = within(screen.getByRole("group", { name: "선행 단계 선택" }))
-    await user.click(dependencies.getByRole("checkbox", { name: "조건 (cond)" }))
+    expect(dependencies.getByRole("checkbox", { name: "조건 (cond)" })).toBeDisabled()
+    expect(dependencies.getByText(/STEP_OUTPUT/)).toBeInTheDocument()
     expect(onChange).not.toHaveBeenCalled()
-    expect(screen.getByRole("status")).toHaveTextContent(/STEP_OUTPUT/)
   })
 
   it("shows existing branch details without allowing published-version edits", async () => {

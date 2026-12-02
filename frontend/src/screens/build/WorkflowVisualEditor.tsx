@@ -16,9 +16,10 @@ import ApprovalPolicySelect from "../../components/approval/ApprovalPolicySelect
 import {
   branchConditionSources,
   connectionProblem,
+  disconnectionProblem,
+  canBeVisualPredecessor,
   loopProtectedStepIds,
   simpleBranchWhen,
-  wouldBreakStepOutputAncestry,
 } from "./workflowGraphModel"
 
 // Keep React Flow out of the initial application bundle until the editor opens.
@@ -56,7 +57,7 @@ const BINDING_LABELS: Record<string, string> = {
   LOOP_CONTEXT: "반복 실행 정보",
   SECRET_REF: "등록된 비밀값 참조",
 }
-const SIMPLE_CONDITION_OPS = ["exists", "is_null", "eq", "ne"] as const
+const SIMPLE_CONDITION_OPS = ["exists", "is_null", "eq", "ne", "gt", "gte", "lt", "lte"] as const
 type SimpleConditionOp = (typeof SIMPLE_CONDITION_OPS)[number]
 
 function object(
@@ -211,10 +212,17 @@ export function addConditionStepToPlan(plan: Plan, sourceId: string): Plan {
 interface SimpleCondition {
   op: SimpleConditionOp
   source: Binding
-  value: string
+  value: string | number | boolean | null
 }
 
-/** Only the small canonical subset is editable. Recursive/typed conditions remain intact. */
+function unaryCondition(op: SimpleConditionOp): boolean { return op === "exists" || op === "is_null" }
+function orderedCondition(op: SimpleConditionOp): boolean { return ["gt", "gte", "lt", "lte"].includes(op) }
+function scalarConditionValue(value: unknown): value is SimpleCondition["value"] {
+  return value === null || typeof value === "string" || typeof value === "boolean" ||
+    (typeof value === "number" && Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value)))
+}
+
+/** Only canonical scalar predicates are editable; recursive and special bindings remain intact. */
 function simpleCondition(value: JsonValue | undefined): SimpleCondition | null {
   const predicate = object(value)
   if (!predicate || !SIMPLE_CONDITION_OPS.includes(predicate.op as SimpleConditionOp))
@@ -233,15 +241,98 @@ function simpleCondition(value: JsonValue | undefined): SimpleCondition | null {
       (source.kind === "STEP_OUTPUT" && typeof source.step_id !== "string")) return null
   const right = unary ? null : toBinding(predicate.right)
   if (!unary && (!right || right.kind !== "LITERAL" ||
-      typeof right.value !== "string" || Object.keys(right).some((key) => !["kind", "value"].includes(key))))
+      !scalarConditionValue(right.value) || (orderedCondition(op) && typeof right.value !== "number" && typeof right.value !== "string") ||
+      Object.keys(right).some((key) => !["kind", "value"].includes(key))))
     return null
-  return { op, source, value: right ? right.value as string : "" }
+  return { op, source, value: right ? right.value as SimpleCondition["value"] : "" }
 }
 
-function simplePredicate(op: SimpleConditionOp, source: Binding, value: string): JsonValue {
+function simplePredicate(op: SimpleConditionOp, source: Binding, value: SimpleCondition["value"]): JsonValue {
   return op === "exists" || op === "is_null"
     ? { op, operand: source }
     : { op, left: source, right: { kind: "LITERAL", value } }
+}
+
+function ScalarConditionEditor({ condition, sources, sourceId, readOnly, onApply }: {
+  condition: SimpleCondition; sources: ConditionSource[]; sourceId: string;
+  readOnly: boolean; onApply: (predicate: JsonValue) => void
+}) {
+  const [op, setOp] = useState(condition.op)
+  const [source, setSource] = useState(condition.source)
+  const [selectedSource, setSelectedSource] = useState(sourceId)
+  const [valueType, setValueType] = useState<string>(condition.value === null ? "null" : typeof condition.value)
+  const [raw, setRaw] = useState(condition.value === null ? "" : String(condition.value))
+  const unary = unaryCondition(op)
+  const ordered = orderedCondition(op)
+  let parsed: SimpleCondition["value"] = null
+  let valid = true
+  if (!unary) {
+    if (valueType === "string") parsed = raw
+    else if (valueType === "number") {
+      try {
+        const num: unknown = JSON.parse(raw)
+        if (typeof num !== "number" || !scalarConditionValue(num)) valid = false
+        else parsed = num
+      } catch { valid = false }
+    } else if (valueType === "boolean") {
+      valid = raw === "true" || raw === "false"
+      parsed = raw === "true"
+    } else if (valueType !== "null") valid = false
+    if (ordered && valueType !== "number" && valueType !== "string") valid = false
+  }
+  const sourceAllowed = sources.some(item => item.id === selectedSource && item.binding.kind === source.kind &&
+    (source.kind === "PLAN_INPUT" ? typeof source.path === "string" &&
+      (source.path === item.binding.path || source.path.startsWith(`${item.binding.path}/`)) :
+      item.binding.step_id === source.step_id))
+  const predicate = simplePredicate(op, source, parsed)
+  const unchanged = JSON.stringify(predicate) === JSON.stringify(simplePredicate(condition.op, condition.source, condition.value))
+  const pointerValid = typeof source.path === "string" &&
+    (source.path === "/" || (source.path.startsWith("/") && !source.path.endsWith("/") &&
+      !source.path.includes("//") && !source.path.includes("#") && !/~(?![01])/.test(source.path)))
+  return <div className="space-y-2">
+    <label htmlFor="visual-condition-op" className="block text-xs text-slate-700">판단 방법</label>
+    <select id="visual-condition-op" disabled={readOnly} value={op}
+      onChange={event => setOp(event.target.value as SimpleConditionOp)} className="w-full rounded border p-2 text-xs">
+      <option value="exists">값이 존재함</option><option value="is_null">값이 null임</option>
+      <option value="eq">값과 같음</option><option value="ne">값과 다름</option>
+      <option value="gt">초과</option><option value="gte">이상</option>
+      <option value="lt">미만</option><option value="lte">이하</option>
+    </select>
+    <label htmlFor="visual-condition-binding" className="block text-xs text-slate-700">판단 대상</label>
+    <select id="visual-condition-binding" value={selectedSource} disabled={readOnly || !sources.length}
+      onChange={event => { const item = sources.find(s => s.id === event.target.value); if (item) { setSelectedSource(item.id); setSource(item.binding) } }}
+      className="w-full rounded border p-2 text-xs">
+      <option value="">기존 참조(선택 항목 외)</option>
+      {sources.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+    </select>
+    <label htmlFor="visual-condition-path" className="block text-xs text-slate-700">데이터 경로 (JSON Pointer)</label>
+    <input id="visual-condition-path" disabled={readOnly} value={String(source.path)}
+      onChange={event => setSource(previous => ({ ...previous, path: event.target.value }))}
+      className="w-full rounded border p-2 text-xs" />
+    {!unary && <>
+      <label htmlFor="visual-condition-type" className="block text-xs">비교값 타입</label>
+      <select id="visual-condition-type" value={valueType} disabled={readOnly} onChange={event => {
+        setValueType(event.target.value); setRaw("")
+      }} className="w-full rounded border p-2 text-xs">
+        <option value="string">문자열</option><option value="number">숫자</option>
+        <option value="boolean" disabled={ordered}>참/거짓</option><option value="null" disabled={ordered}>null</option>
+      </select>
+      {valueType === "boolean" ? <><label htmlFor="visual-condition-value">비교할 참/거짓</label>
+        <select id="visual-condition-value" disabled={readOnly} value={raw} onChange={event => setRaw(event.target.value)} className="w-full rounded border p-2 text-xs">
+          <option value="">선택하세요</option><option value="true">참</option><option value="false">거짓</option>
+        </select></> : valueType !== "null" && <><label htmlFor="visual-condition-value">{valueType === "number" ? "비교할 숫자" : "비교할 문자열"}</label>
+        <input id="visual-condition-value" disabled={readOnly} value={raw} onChange={event => setRaw(event.target.value)}
+          className="w-full rounded border p-2 text-xs" /></>}
+    </>}
+    {!readOnly && <>
+      <p className="text-xs text-slate-600">문자열 "1"과 숫자 1은 다릅니다. 순서 비교는 양쪽이 숫자 또는 양쪽이 문자열이어야 합니다. 실제 결과 타입은 서버 검증 및 실행 시 확인됩니다.</p>
+      {(!valid || !pointerValid || !sourceAllowed) && <p className="text-xs text-amber-800">판단 대상, 경로 및 비교값 타입을 확인하세요. 기존 조건은 유지됩니다.</p>}
+      {!unchanged && <p className="text-xs text-amber-800">조건 적용 전에는 실행 계획에 반영되지 않습니다. 다른 단계로 이동하면 미적용 입력은 사라집니다.</p>}
+      <button type="button" disabled={!valid || !pointerValid || !sourceAllowed || unchanged}
+        onClick={() => { if (valid && pointerValid && sourceAllowed && !unchanged) onApply(predicate) }}
+        className="rounded border px-2 py-1 text-xs disabled:opacity-40">조건 적용</button>
+    </>}
+  </div>
 }
 
 function ancestorStepIds(steps: Step[], stepId: string): Set<string> {
@@ -359,7 +450,7 @@ export function addGuidedToolStepToPlan(
   const predecessor = predecessorId
     ? steps.find((step) => step.id === predecessorId)
     : null
-  if (predecessorId && (!predecessor || loopProtectedStepIds(steps).has(predecessorId)))
+  if (predecessorId && (!predecessor || !canBeVisualPredecessor(steps, predecessorId)))
     return plan
   if ((branchExpected !== null && predecessor?.type !== "CONDITION") ||
       (predecessor?.type === "CONDITION" && branchExpected === null))
@@ -552,6 +643,8 @@ export default function WorkflowVisualEditor({
   const [warning, setWarning] = useState("")
   const [newBindingName, setNewBindingName] = useState("")
   const [newConditionSource, setNewConditionSource] = useState("")
+  const [joinParents, setJoinParents] = useState<string[]>([])
+  const [joinPolicy, setJoinPolicy] = useState("ALL_SUCCESS")
   const [newApprovalPolicyId, setNewApprovalPolicyId] = useState<string | null>(null)
   const [view, setView] = useState<"graph" | "list">("graph")
   const [addSection, setAddSection] = useState<"tool" | "condition" | "join" | "approval" | "loop">("tool")
@@ -601,7 +694,7 @@ export default function WorkflowVisualEditor({
   const selectedTool = tools.find((tool) => tool.id === toolId)
   const selectedPredecessor = steps?.find((step) => step.id === predecessorId)
   const predecessorOptions = (steps ?? []).filter(
-    (step) => !loopProtectedStepIds(steps ?? []).has(step.id),
+    (step) => canBeVisualPredecessor(steps ?? [], step.id),
   )
   const toolAddDisabled = readOnly || toolLoading || !selectedTool?.current_version_id ||
     (selectedPredecessor?.type === "CONDITION" && !["true", "false"].includes(branchSelection))
@@ -736,11 +829,16 @@ export default function WorkflowVisualEditor({
     setWarning("독립 반복 단계와 본문 도구를 추가했습니다. 입력값·완료 응답·실행 한도를 확인한 뒤 저장 및 서버 검증하세요.")
   }
   const addJoin = () => {
-    if (!steps?.length || readOnly) return
+    if (!steps?.length || readOnly || !joinParents.length ||
+        !joinParents.every(id => predecessorOptions.some(step => step.id === id)) ||
+        !["ALL_SUCCESS", "ALL_COMPLETE", "ANY_SUCCESS"].includes(joinPolicy)) return
     const next = addStepToPlan(plan, "JOIN")
-    onChange(next)
-    setSelected(getVisualSteps(next)?.at(-1)?.id ?? null)
-    setWarning("합류 단계에는 상위 단계를 한 개 이상 연결해야 합니다.")
+    const created = getVisualSteps(next)?.at(-1)
+    if (!created || next === plan || joinParents.some(id => connectionProblem(getVisualSteps(next)!, id, created.id))) return
+    onChange(updateStepInPlan(next, created.id, step => ({ ...step, depends_on: [...joinParents], config: { policy: joinPolicy } })))
+    setSelected(created.id)
+    setJoinParents([])
+    setWarning("선택한 선행 단계와 합류 정책을 설정했습니다. 초안 저장 후 서버 검증하세요.")
   }
   const addApproval = () => {
     if (readOnly || !newApprovalPolicyId) return
@@ -792,12 +890,7 @@ export default function WorkflowVisualEditor({
       if (!latestSteps) continue
       const target = latestSteps.find((step) => step.id === targetId)
       if (!target?.depends_on.includes(source)) continue
-      const loopScoped = loopProtectedStepIds(latestSteps)
-      if (
-        loopScoped.has(targetId) ||
-        loopScoped.has(source) ||
-        wouldBreakStepOutputAncestry(latestSteps, source, targetId)
-      ) {
+      if (disconnectionProblem(latestSteps, source, targetId)) {
         blocked++
         continue
       }
@@ -809,7 +902,7 @@ export default function WorkflowVisualEditor({
     if (next !== plan) onChange(next)
     setWarning(
       blocked
-        ? "LOOP 범위 또는 하위 단계의 STEP_OUTPUT 참조가 영향을 받는 연결은 보호했습니다. 고급 JSON에서 안전하게 수정하세요."
+        ? "LOOP 범위, STEP_OUTPUT 참조 또는 필수 합류 연결을 보호했습니다. 고급 JSON에서 확인하세요."
         : "연결을 제거했습니다. 저장 전 서버 검증으로 참조 관계를 확인하세요.",
     )
   }
@@ -1010,7 +1103,7 @@ export default function WorkflowVisualEditor({
           <input id="visual-loop-limit" type="number" min={1} max={loopCapacity} disabled={readOnly || loopCapacity === 0}
             value={loopLimit} onChange={event => setLoopLimit(event.target.value)} className="w-full rounded border p-2 text-xs" />
           <p className="text-xs text-slate-500">배열 길이가 제한을 초과하면 반복은 실패합니다. 빈 배열은 본문을 실행하지 않습니다. 도구 입력 스키마와 전체 실행 시간은 서버에서 확인해야 합니다.</p>
-          <p className="text-xs text-amber-800">독립 실행 반복을 추가합니다. 기존 단계와 연결하거나 복합 본문·WHILE을 만들려면 고급 JSON을 사용하세요.</p>
+          <p className="text-xs text-amber-800">독립 실행 반복을 추가합니다. 반복 완료 뒤 일반 단계를 연결할 수 있습니다. 반복의 선행 연결·복합 본문·WHILE 작성은 고급 JSON을 사용하세요.</p>
           <button type="button" disabled={loopCandidate === plan} onClick={addLoop}
             className="w-full rounded bg-indigo-600 p-2 text-sm text-white disabled:opacity-40">목록 반복 단계 추가</button>
         </div>}
@@ -1056,11 +1149,23 @@ export default function WorkflowVisualEditor({
         {addSection === "join" && (
           <section aria-label="합류 단계 추가 설정" className="space-y-3">
             <p className="text-xs text-slate-600">
-              서로 독립적인 단계는 실행 한도 내에서 병렬 실행될 수 있습니다. 합류 단계는 여러 선행 단계의 실행 결과를 기다립니다. 합류를 추가한 뒤 연결과 정책을 선택하세요.
+              서로 독립적인 단계는 실행 한도 내에서 병렬 실행될 수 있습니다. 합류할 선행 단계와 정책을 선택하세요.
             </p>
+        <fieldset disabled={readOnly} className="space-y-1">
+          <legend className="text-xs font-medium">합류할 선행 단계 (한 개 이상)</legend>
+          {predecessorOptions.map(step => <label key={step.id} className="flex gap-2 text-xs">
+            <input type="checkbox" aria-label={`합류 선행: ${step.name} (${step.id})`} checked={joinParents.includes(step.id)}
+              onChange={event => setJoinParents(previous => event.target.checked ? [...previous, step.id] : previous.filter(id => id !== step.id))} />
+            {step.name} ({step.id})
+          </label>)}
+        </fieldset>
+        <label htmlFor="new-join-policy" className="block text-xs">새 합류 정책</label>
+        <select id="new-join-policy" disabled={readOnly} value={joinPolicy} onChange={event => setJoinPolicy(event.target.value)} className="w-full rounded border p-2 text-xs">
+          <option value="ALL_SUCCESS">모든 단계 성공</option><option value="ALL_COMPLETE">모든 단계 완료</option><option value="ANY_SUCCESS">하나 이상 성공</option>
+        </select>
         <button
           type="button"
-          disabled={readOnly || steps.length === 0}
+          disabled={readOnly || !joinParents.length || !joinParents.every(id => predecessorOptions.some(step => step.id === id))}
           onClick={addJoin}
           className="flex items-center justify-center gap-2 rounded-lg p-2 text-sm border border-slate-300 bg-white w-full disabled:opacity-40"
         >
@@ -1356,14 +1461,19 @@ export default function WorkflowVisualEditor({
               </legend>
               {steps
                 .filter((step) => step.id !== active.id)
-                .map((step) => (
+                .map((step) => {
+                  const checked = active.depends_on.includes(step.id)
+                  const reason = checked ? disconnectionProblem(steps, step.id, active.id) : connectionProblem(steps, step.id, active.id)
+                  return (
                   <label
                     key={step.id}
                     className="flex items-start gap-2 text-xs text-slate-600"
                   >
                     <input
                       type="checkbox"
-                      checked={active.depends_on.includes(step.id)}
+                      aria-label={`${step.name} (${step.id})`}
+                      disabled={readOnly || reason !== null}
+                      checked={checked}
                       onChange={(event) => {
                         if (event.target.checked) {
                           connectGraph(step.id, active.id)
@@ -1372,9 +1482,9 @@ export default function WorkflowVisualEditor({
                         }
                       }}
                     />
-                    {step.name} ({step.id})
+                    <span>{step.name} ({step.id}){reason && <span className="block text-amber-800">{reason}</span>}</span>
                   </label>
-                ))}
+                )})}
               {steps.length <= 1 && (
                 <p className="text-xs text-slate-400">
                   연결 가능한 다른 단계가 없습니다.
@@ -1532,82 +1642,9 @@ export default function WorkflowVisualEditor({
                     복합 조건식·특수 바인딩 또는 반복 본문 조건은 고급 JSON에서만 수정합니다. 기존 값은 유지됩니다.
                   </p>
                 ) : (
-                  <>
-                    <label htmlFor="visual-condition-op" className="block text-xs text-slate-700">판단 방법</label>
-                    <select
-                      id="visual-condition-op"
-                      disabled={readOnly}
-                      value={condition.op}
-                      onChange={(event) => updateConfig((current) => ({
-                        ...current,
-                        predicate: simplePredicate(
-                          event.target.value as SimpleConditionOp,
-                          condition.source,
-                          condition.value,
-                        ),
-                      }))}
-                      className="w-full rounded-md border border-slate-300 bg-white p-2 text-xs"
-                    >
-                      <option value="exists">값이 존재함</option>
-                      <option value="is_null">값이 null임</option>
-                      <option value="eq">문자열 값과 같음</option>
-                      <option value="ne">문자열 값과 다름</option>
-                    </select>
-                    <label htmlFor="visual-condition-binding" className="block text-xs text-slate-700">판단 대상</label>
-                    <select
-                      id="visual-condition-binding"
-                      disabled={readOnly || availableSources.length === 0}
-                      value={currentConditionSource}
-                      onChange={(event) => {
-                        const source = availableSources.find((item) => item.id === event.target.value)
-                        if (!source) return
-                        updateConfig((current) => ({
-                          ...current,
-                          predicate: simplePredicate(condition.op, source.binding, condition.value),
-                        }))
-                      }}
-                      className="w-full rounded-md border border-slate-300 bg-white p-2 text-xs"
-                    >
-                      <option value="">기존 참조(선택 항목 외)</option>
-                      {availableSources.map((source) => (
-                        <option key={source.id} value={source.id}>{source.label}</option>
-                      ))}
-                    </select>
-                    <label htmlFor="visual-condition-path" className="block text-xs text-slate-700">데이터 경로 (JSON Pointer)</label>
-                    <input
-                      id="visual-condition-path"
-                      disabled={readOnly}
-                      value={String(condition.source.path)}
-                      onChange={(event) => updateConfig((current) => ({
-                        ...current,
-                        predicate: simplePredicate(
-                          condition.op,
-                          { ...condition.source, path: event.target.value },
-                          condition.value,
-                        ),
-                      }))}
-                      className="w-full rounded-md border border-slate-300 bg-white p-2 text-xs"
-                      placeholder="/structured_content/value"
-                    />
-                    {(condition.op === "eq" || condition.op === "ne") && (
-                      <>
-                        <label htmlFor="visual-condition-value" className="block text-xs text-slate-700">비교할 문자열</label>
-                        <input
-                          id="visual-condition-value"
-                          disabled={readOnly}
-                          value={condition.value}
-                          onChange={(event) => updateConfig((current) => ({
-                            ...current,
-                            predicate: simplePredicate(condition.op, condition.source, event.target.value),
-                          }))}
-                          className="w-full rounded-md border border-slate-300 bg-white p-2 text-xs"
-                        />
-                      </>
-                    )}
-                    <p className="text-xs text-amber-800">
-                      단계 결과는 /structured_content 등 실제 반환 구조를 확인하세요. 저장 후 서버 검증이 필요합니다.
-                    </p>
-                  </>
+                  <ScalarConditionEditor key={`${active.id}:${JSON.stringify(config?.predicate)}`}
+                    condition={condition} sources={availableSources} sourceId={currentConditionSource} readOnly={readOnly}
+                    onApply={predicate => updateConfig(current => ({ ...current, predicate }))} />
                 )}
               </div>
             )}
