@@ -9,8 +9,8 @@ import {
   Trash2,
   Wrench,
 } from "lucide-react"
-import { listMCPTools } from "../../api/mcp"
-import type { MCPToolDto, JsonValue } from "../../api/types"
+import { getToolVersion, listMCPTools } from "../../api/mcp"
+import type { MCPToolDto, MCPToolVersionDto, JsonValue } from "../../api/types"
 import { isAbortError } from "../../api/client"
 import ApprovalPolicySelect from "../../components/approval/ApprovalPolicySelect"
 import {
@@ -410,6 +410,54 @@ function bindingForKind(kind: string): Binding {
   }
 }
 
+/** Schema is advisory only. Complex schemas remain server-validated; never infer defaults. */
+function schemaFields(schema: JsonValue | null | undefined) {
+  const root = object(schema ?? undefined)
+  const properties = object(root?.properties)
+  if (!root || (root.type !== undefined && root.type !== "object") || !properties ||
+      ["$ref", "allOf", "anyOf", "oneOf", "if", "then", "else", "dependentSchemas", "dependencies", "dependentRequired", "not"].some(key => key in root) ||
+      (root.required !== undefined && (!Array.isArray(root.required) || !root.required.every(name => typeof name === "string")))) return null
+  const required = Array.isArray(root.required) ? root.required as string[] : []
+  return Array.from(new Set([...required, ...Object.keys(properties)])).map(name => {
+    const field = object(Object.prototype.hasOwnProperty.call(properties, name) ? properties[name] : undefined)
+    return { name, required: required.includes(name),
+      type: typeof field?.type === "string" ? field.type : "복합/미지정",
+      description: typeof field?.description === "string" ? field.description : "" }
+  })
+}
+
+function LiteralJsonEditor({ name, value, onApply }: {
+  name: string; value: JsonValue | undefined; onApply: (value: JsonValue) => void
+}) {
+  const initial = JSON.stringify(value ?? null)
+  const [draft, setDraft] = useState(initial)
+  const [error, setError] = useState("")
+  const apply = () => {
+    try {
+      const parsed: JsonValue = JSON.parse(draft)
+      // JSON.parse accepts overflowing numbers; never serialize them silently as null.
+      const safe = (item: JsonValue): boolean => typeof item === "number"
+        ? Number.isFinite(item) && (!Number.isInteger(item) || Number.isSafeInteger(item))
+        : Array.isArray(item) ? item.every(safe)
+        : item !== null && typeof item === "object" ? Object.values(item).every(safe) : true
+      if (!safe(parsed)) throw new Error("unsafe number")
+      setError("")
+      onApply(parsed)
+    } catch {
+      setError("올바른 JSON 및 표현 가능한 숫자를 입력하세요. 기존 값은 유지됩니다.")
+    }
+  }
+  return <details className="rounded border border-slate-200 p-2 text-xs">
+    <summary className="cursor-pointer">숫자·참/거짓·배열·객체 등 JSON 값 입력</summary>
+    <p className="mt-2 text-slate-600">예: 10, true, ["항목"], {'{"count": 1}'}. 문자열은 큰따옴표로 감싸세요. 비밀값은 입력하지 마세요.</p>
+    <textarea aria-label={`${name} JSON 값`} value={draft} onChange={event => { setDraft(event.target.value); setError("") }}
+      rows={3} className="mt-2 w-full rounded border border-slate-300 p-2 font-mono" />
+    {error && <p role="alert" className="text-red-700">{error}</p>}
+    <button type="button" disabled={draft === initial} onClick={apply} className="mt-1 rounded border border-indigo-200 px-2 py-1 text-indigo-700 disabled:opacity-40">JSON 값 적용</button>
+    <p className="mt-1 text-slate-500">적용 버튼을 눌러야 초안에 반영됩니다. 저장·서버 검증은 별도입니다.</p>
+  </details>
+}
+
 interface Props {
   plan: Plan
   onChange: (plan: Plan) => void
@@ -442,6 +490,8 @@ export default function WorkflowVisualEditor({
   const [view, setView] = useState<"graph" | "list">("graph")
   const [addSection, setAddSection] = useState<"tool" | "condition" | "join" | "approval">("tool")
   const [responseExpanded, setResponseExpanded] = useState(false)
+  const [knownToolOwners, setKnownToolOwners] = useState<Record<string, string>>({})
+  const [schemaResult, setSchemaResult] = useState<{ versionId: string; toolId: string; row: MCPToolVersionDto | null } | null>(null)
 
   useEffect(() => {
     if (readOnly) return
@@ -489,6 +539,25 @@ export default function WorkflowVisualEditor({
   const responseBodyIds = steps ? loopBodyTemplateIds(steps) : new Set<string>()
   const config = object(active?.config)
   const bindings = active?.type === "TOOL" ? object(config?.bindings) : null
+  const pinnedVersionId = active?.type === "TOOL" && typeof config?.tool_version_id === "string" ? config.tool_version_id : ""
+  const pinnedToolId = pinnedVersionId ? ((Object.prototype.hasOwnProperty.call(knownToolOwners, pinnedVersionId) ? knownToolOwners[pinnedVersionId] : undefined) ??
+    tools.find(tool => tool.current_version_id === pinnedVersionId)?.id ?? "") : ""
+  useEffect(() => {
+    if (!pinnedToolId || !pinnedVersionId || readOnly) return
+    const controller = new AbortController()
+    void Promise.resolve().then(() => getToolVersion(pinnedToolId, pinnedVersionId, controller.signal))
+      .then(row => {
+        if (controller.signal.aborted) return
+        setSchemaResult({ versionId: pinnedVersionId, toolId: pinnedToolId,
+          row: row.id === pinnedVersionId && row.mcp_tool_id === pinnedToolId ? row : null })
+      }).catch(() => {
+        if (!controller.signal.aborted) setSchemaResult({ versionId: pinnedVersionId, toolId: pinnedToolId, row: null })
+      })
+    return () => controller.abort()
+  }, [pinnedToolId, pinnedVersionId, readOnly])
+  const resolvedSchema = !readOnly && schemaResult?.versionId === pinnedVersionId && schemaResult.toolId === pinnedToolId
+    ? schemaResult : null
+  const fields = schemaFields(resolvedSchema?.row?.input_schema)
   const sources = conditionSources(plan, steps ?? [])
   const condition = active?.type === "CONDITION" && !responseBodyIds.has(active.id)
     ? simpleCondition(config?.predicate) : null
@@ -546,6 +615,7 @@ export default function WorkflowVisualEditor({
       setWarning("선행 단계·조건 연결을 안전하게 구성할 수 없습니다. 기존 계획은 유지됩니다.")
       return
     }
+    setKnownToolOwners(previous => ({ ...previous, [selectedTool.current_version_id!]: selectedTool.id }))
     onChange(next)
     setSelected(getVisualSteps(next)?.at(-1)?.id ?? null)
     setPredecessorId("")
@@ -805,7 +875,7 @@ export default function WorkflowVisualEditor({
           <Plus size={15} /> 도구 단계 추가
         </button>
         <p className="text-xs text-slate-500">
-          단계를 추가한 뒤 입력 바인딩과 완료 응답을 확인하고 저장·검증해야 실행할 수 있습니다.
+          {readOnly ? "이 버전의 기존 도구와 연결 정보를 조회할 수 있습니다." : "단계를 추가한 뒤 입력 바인딩과 완료 응답을 확인하고 저장·검증해야 실행할 수 있습니다."}
         </p>
           </section>
         )}
@@ -902,7 +972,7 @@ export default function WorkflowVisualEditor({
           </button>
           {!responseExpanded && steps.length > 0 && responseStepIds?.length === 0 && (
             <p className="text-xs text-amber-700">
-              응답 단계가 없습니다. 설정을 펼쳐 하나 이상 선택하세요.
+              {readOnly ? "저장된 응답 단계가 없습니다." : "응답 단계가 없습니다. 설정을 펼쳐 하나 이상 선택하세요."}
             </p>
           )}
           {responseExpanded && (
@@ -916,8 +986,7 @@ export default function WorkflowVisualEditor({
             완료 응답 단계
           </legend>
           <p className="text-xs text-slate-600 leading-relaxed">
-            실행 결과로 반환할 단계를 하나 이상 선택하세요. 선행 연결과는
-            별개의 설정입니다.
+            {readOnly ? "실행 결과로 반환하도록 저장된 단계입니다." : "실행 결과로 반환할 단계를 하나 이상 선택하세요. 선행 연결과는 별개의 설정입니다."}
           </p>
           {responseStepIds === null ? (
             <p role="alert" className="text-xs text-amber-700">
@@ -956,7 +1025,7 @@ export default function WorkflowVisualEditor({
               </div>
               {steps.length > 0 && responseStepIds.length === 0 && (
                 <p role="alert" className="text-xs text-amber-700">
-                  응답 단계가 지정되지 않았습니다. 서버 검증 전에 하나 이상 선택하세요.
+                  {readOnly ? "저장된 응답 단계가 없습니다." : "응답 단계가 지정되지 않았습니다. 서버 검증 전에 하나 이상 선택하세요."}
                 </p>
               )}
             </>
@@ -1108,7 +1177,7 @@ export default function WorkflowVisualEditor({
       >
         {!active ? (
           <p className="text-sm text-slate-500">
-            중앙의 단계를 선택해 이름·연결·도구 입력을 설정하세요.
+            {readOnly ? "중앙의 단계를 선택해 저장된 이름·연결·도구 입력을 확인하세요." : "중앙의 단계를 선택해 이름·연결·도구 입력을 설정하세요."}
           </p>
         ) : (
           <>
@@ -1400,18 +1469,36 @@ export default function WorkflowVisualEditor({
                     {String(config?.tool_version_id ?? "미설정")}
                   </p>
                   <p className="mt-1">
-                    선택한 ToolVersion ID는 저장 후 고정됩니다. 변경은 고급 JSON에서 가능합니다.
+                    {readOnly ? "이 버전에 저장된 고정 ToolVersion ID입니다." : "선택한 ToolVersion ID는 저장 후 고정됩니다. 변경은 고급 JSON에서 가능합니다."}
                   </p>
                 </details>
                 <h3 className="font-semibold text-sm text-slate-800">
                   도구 입력값
                 </h3>
                 <p className="text-xs text-slate-500">
-                  직접 입력하거나 실행 입력값·이전 단계 결과를 연결하세요. 입력 항목의 이름은 도구가 요구하는 이름을 사용합니다.
+                  {readOnly ? "저장된 입력값과 데이터 연결을 확인할 수 있습니다." : "직접 입력하거나 실행 입력값·이전 단계 결과를 연결하세요. 입력 항목의 이름은 도구가 요구하는 이름을 사용합니다."}
                 </p>
+                {!readOnly && <section aria-label="고정 도구 버전 입력 스키마" className="rounded-md border border-indigo-100 bg-indigo-50/50 p-2 space-y-2 text-xs">
+                  <p className="font-medium text-slate-800">도구가 요구하는 입력 항목</p>
+                  {!pinnedToolId ? <p>현재 도구 목록에서 고정 버전의 소유 도구를 확인할 수 없습니다. 수동 입력을 사용하세요.</p>
+                    : !resolvedSchema ? <p>고정 버전 입력 정보를 조회 중입니다.</p>
+                    : !fields ? <p>입력 스키마를 조회할 수 없거나 복합 구조입니다. 수동 입력 또는 고급 JSON을 사용하세요.</p>
+                    : fields.length === 0 ? <p>표시할 최상위 입력 항목이 없습니다.</p>
+                    : <ul className="space-y-2">{fields.map(field => {
+                        const configured = bindings !== null && Object.prototype.hasOwnProperty.call(bindings, field.name)
+                        return <li key={field.name} className="border-b border-indigo-100 pb-2 last:border-0">
+                          <p className="font-medium break-all">{field.name} · {field.required ? "필수" : "선택"} · {field.type}</p>
+                          {field.description && <p className="break-words">{field.description}</p>}
+                          <p className={field.required && !configured ? "text-amber-800" : "text-slate-600"}>{bindings === null ? "설정 확인 불가" : configured ? "연결 있음 (유효성 미확인)" : "미설정"}</p>
+                          {bindings !== null && !configured && <button type="button" onClick={() => setNewBindingName(field.name)}
+                            className="mt-1 rounded border border-indigo-200 bg-white px-2 py-1 text-indigo-700">입력 이름 선택: {field.name}</button>}
+                        </li>
+                      })}</ul>}
+                  <p className="text-slate-500">최상위 스키마 안내만 제공합니다. 값·조건·복합 타입의 최종 검증은 서버에서 수행합니다. 비밀값은 직접 입력하지 마세요.</p>
+                </section>}
                 {bindings === null && (
                   <p role="alert" className="text-xs text-amber-700">
-                    바인딩 구조를 읽을 수 없습니다. 고급 JSON에서 수정하세요.
+                    {readOnly ? "바인딩 구조를 읽을 수 없습니다. 고급 JSON에서 확인하세요." : "바인딩 구조를 읽을 수 없습니다. 고급 JSON에서 수정하세요."}
                   </p>
                 )}
                 {bindings &&
@@ -1490,10 +1577,11 @@ export default function WorkflowVisualEditor({
                                 />
                                 {typeof binding.value !== "string" && (
                                   <p className="text-xs text-amber-700">
-                                    숫자·배열·객체 리터럴은 타입을 보존하도록
-                                    고급 JSON에서만 수정합니다.
+                                    {readOnly ? "저장된 JSON 값의 타입을 그대로 표시합니다." : "기존 값의 타입을 보존합니다. 변경하려면 아래 JSON 값 입력을 사용하세요."}
                                   </p>
                                 )}
+                                {!readOnly && <LiteralJsonEditor key={`${active.id}:${name}:${JSON.stringify(binding.value)}`}
+                                  name={name} value={binding.value} onApply={value => updateBinding(name, { ...binding, value })} />}
                               </>
                             ) : (
                               <>
@@ -1594,8 +1682,7 @@ export default function WorkflowVisualEditor({
               <div className="text-xs rounded-md bg-amber-50 text-amber-900 p-3 flex gap-2">
                 <ShieldAlert size={15} className="shrink-0" />
                 <span>
-                  이 단계의 조건식·정책·반복 설정은 고급 JSON에서 편집하세요.
-                  현재 구성은 변경하지 않습니다.
+                  {readOnly ? "이 단계의 조건식·정책·반복 설정은 고급 JSON에서 확인할 수 있습니다." : "이 단계의 조건식·정책·반복 설정은 고급 JSON에서 편집하세요. 현재 구성은 변경하지 않습니다."}
                 </span>
               </div>
             )}

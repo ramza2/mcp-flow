@@ -16,11 +16,11 @@ import {
   branchConditionSources,
   simpleBranchWhen,
 } from "@/screens/build/workflowGraphModel"
-import { listMCPTools } from "@/api/mcp"
+import { getToolVersion, listMCPTools } from "@/api/mcp"
 import { getApprovalPolicy, listApprovalPolicies } from "@/api/approvalPolicies"
 import type { JsonValue, MCPToolDto } from "@/api/types"
 
-vi.mock("@/api/mcp", () => ({ listMCPTools: vi.fn() }))
+vi.mock("@/api/mcp", () => ({ listMCPTools: vi.fn(), getToolVersion: vi.fn() }))
 vi.mock("@/api/approvalPolicies", () => ({
   listApprovalPolicies: vi.fn(),
   getApprovalPolicy: vi.fn(),
@@ -96,6 +96,7 @@ function basePlan(): Plan {
 describe("Canonical visual workflow editor", () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    vi.mocked(getToolVersion).mockRejectedValue(new Error("fixture schema unavailable"))
     vi.mocked(listMCPTools).mockResolvedValue({
       items: [activeTool],
       page: 1,
@@ -113,6 +114,91 @@ describe("Canonical visual workflow editor", () => {
     vi.mocked(getApprovalPolicy).mockResolvedValue(activeApprovalPolicy)
   })
 
+
+
+  it("shows exact pinned schema fields without adding defaults or modifying the plan", async () => {
+    const user = userEvent.setup()
+    vi.mocked(getToolVersion).mockResolvedValueOnce({
+      id: toolVersionId, mcp_tool_id: activeTool.id, version_no: 1,
+      input_schema: { type: "object", required: ["count"], properties: { count: { type: "integer", default: 5 }, topic: { type: "string" } } },
+      output_schema: null, remote_description: null, annotations: null, schema_dialect: null,
+      content_hash: "hash", validation_status: "VALID", validation_errors: null, discovered_at: "", created_at: "",
+    })
+    const onChange = vi.fn()
+    render(<WorkflowVisualEditor plan={addStepToPlan(basePlan(), "TOOL", toolVersionId)} readOnly={false} onChange={onChange} />)
+    await user.click(screen.getByRole("button", { name: "목록" }))
+    await user.click(screen.getByRole("button", { name: "도구 실행 1 단계 선택" }))
+    expect(await screen.findByText("count · 필수 · integer")).toBeInTheDocument()
+    expect(screen.getByText("topic · 선택 · string")).toBeInTheDocument()
+    expect(getToolVersion).toHaveBeenCalledWith(activeTool.id, toolVersionId, expect.any(AbortSignal))
+    await user.click(screen.getByRole("button", { name: "입력 이름 선택: count" }))
+    expect(screen.getByLabelText("새 바인딩 이름")).toHaveValue("count")
+    expect(onChange).not.toHaveBeenCalled()
+  })
+
+  it("does not substitute the current schema for an unknown historical version", async () => {
+    const user = userEvent.setup()
+    const onChange = vi.fn()
+    render(<WorkflowVisualEditor plan={addStepToPlan(basePlan(), "TOOL", "older-version")} readOnly={false} onChange={onChange} />)
+    await user.click(screen.getByRole("button", { name: "목록" }))
+    await user.click(screen.getByRole("button", { name: "도구 실행 1 단계 선택" }))
+    expect(screen.getByText(/고정 버전의 소유 도구를 확인할 수 없습니다/)).toBeInTheDocument()
+    expect(getToolVersion).not.toHaveBeenCalled()
+    expect(onChange).not.toHaveBeenCalled()
+  })
+
+  it("applies a typed literal only explicitly and preserves it on invalid JSON", async () => {
+    const user = userEvent.setup()
+    const onChange = vi.fn()
+    const plan = updateStepInPlan(addStepToPlan(basePlan(), "TOOL", toolVersionId), "tool_1", step => ({
+      ...step, config: { tool_version_id: toolVersionId, bindings: { count: { kind: "LITERAL", value: 3 }, untouched: { kind: "LITERAL", value: true } } },
+    }))
+    render(<WorkflowVisualEditor plan={plan} readOnly={false} onChange={onChange} />)
+    await user.click(screen.getByRole("button", { name: "목록" }))
+    await user.click(screen.getByRole("button", { name: "도구 실행 1 단계 선택" }))
+    const field = screen.getByLabelText("count JSON 값")
+    const detail = field.closest("details")!
+    fireEvent.click(detail.querySelector("summary")!)
+    fireEvent.change(field, { target: { value: "1e999" } })
+    fireEvent.click(within(detail).getByRole("button", { name: "JSON 값 적용" }))
+    expect(onChange).not.toHaveBeenCalled()
+    expect(within(detail).getByRole("alert")).toHaveTextContent("기존 값은 유지")
+    fireEvent.change(field, { target: { value: "7" } })
+    expect(onChange).not.toHaveBeenCalled()
+    fireEvent.click(within(detail).getByRole("button", { name: "JSON 값 적용" }))
+    expect(getVisualSteps(onChange.mock.calls[0][0])?.[0].config).toEqual({
+      tool_version_id: toolVersionId, bindings: { count: { kind: "LITERAL", value: 7 }, untouched: { kind: "LITERAL", value: true } },
+    })
+  })
+
+
+  it("rejects a schema response with a different version ID", async () => {
+    const user = userEvent.setup()
+    vi.mocked(getToolVersion).mockResolvedValueOnce({
+      id: "different", mcp_tool_id: activeTool.id, version_no: 2,
+      input_schema: { type: "object", properties: { wrong: { type: "string" } } },
+      output_schema: null, remote_description: null, annotations: null, schema_dialect: null,
+      content_hash: "hash", validation_status: "VALID", validation_errors: null, discovered_at: "", created_at: "",
+    })
+    const onChange = vi.fn()
+    render(<WorkflowVisualEditor plan={addStepToPlan(basePlan(), "TOOL", toolVersionId)} readOnly={false} onChange={onChange} />)
+    await user.click(screen.getByRole("button", { name: "목록" }))
+    await user.click(screen.getByRole("button", { name: "도구 실행 1 단계 선택" }))
+    expect(await screen.findByText(/입력 스키마를 조회할 수 없거나 복합 구조입니다/)).toBeInTheDocument()
+    expect(screen.queryByText("wrong · 선택 · string")).not.toBeInTheDocument()
+    expect(onChange).not.toHaveBeenCalled()
+  })
+
+  it("falls back safely when schema fetch fails", async () => {
+    const user = userEvent.setup()
+    const onChange = vi.fn()
+    render(<WorkflowVisualEditor plan={addStepToPlan(basePlan(), "TOOL", toolVersionId)} readOnly={false} onChange={onChange} />)
+    await user.click(screen.getByRole("button", { name: "목록" }))
+    await user.click(screen.getByRole("button", { name: "도구 실행 1 단계 선택" }))
+    expect(await screen.findByText(/입력 스키마를 조회할 수 없거나 복합 구조입니다/)).toBeInTheDocument()
+    expect(screen.getByLabelText("새 바인딩 이름")).toBeEnabled()
+    expect(onChange).not.toHaveBeenCalled()
+  })
 
   it("prepares the next tool from a selected step without mutating the plan until add", async () => {
     const user = userEvent.setup()

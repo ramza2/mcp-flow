@@ -20,7 +20,7 @@ vi.mock('@/api/workflows', () => ({
   changeWorkflowStatus: vi.fn(),
   createWorkflowExecution: vi.fn(),
 }));
-vi.mock('@/api/mcp', () => ({ listMCPTools: vi.fn() }));
+vi.mock('@/api/mcp', () => ({ listMCPTools: vi.fn(), getToolVersion: vi.fn().mockRejectedValue(new Error('fixture schema unavailable')) }));
 
 import {
   listWorkflows, createWorkflow, getWorkflow, listWorkflowVersions,
@@ -588,6 +588,8 @@ describe('Workflow real registry — no mock IDs or pretend save', () => {
     fireEvent.click(screen.getByRole('button', { name: '고급 JSON' }));
     expect(screen.getByRole('textbox', { name: '실행 계획 JSON' })).toBeDisabled();
     expect(screen.queryByRole('button', { name: '초안 저장' })).not.toBeInTheDocument();
+    expect(screen.getByRole('region', { name: '실행 계획 조회 안내' })).toBeInTheDocument();
+    expect(screen.queryByText(/도구·연결·입력값 설정 → 완료 응답 확인 → 초안 저장/)).not.toBeInTheDocument();
     expect(saveWorkflowPlan).not.toHaveBeenCalled();
     expect(validateWorkflowVersion).not.toHaveBeenCalled();
   });

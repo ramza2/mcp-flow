@@ -14,6 +14,7 @@ interface Props {
   status: WorkflowVersionValidationStatus;
   contentHash: string;
   dirty: boolean;
+  readOnly?: boolean;
 }
 
 /** Presentation only: the server's validation_report and canonical status stay unchanged. */
@@ -42,7 +43,7 @@ function errorLabel(value: JsonValue): string {
   return '검증 오류가 있습니다. 전체 보고서에서 자세한 내용을 확인하세요.';
 }
 
-export default function WorkflowValidationReport({ report, status, contentHash, dirty }: Props) {
+export default function WorkflowValidationReport({ report, status, contentHash, dirty, readOnly = false }: Props) {
   const current = isCurrentWorkflowValidation(status, report, contentHash);
   const failed = !dirty && status === 'INVALID' && report.valid === false;
   const success = !dirty && current;
@@ -52,7 +53,9 @@ export default function WorkflowValidationReport({ report, status, contentHash, 
     ? '변경된 초안은 아직 검증되지 않았습니다'
     : success ? '워크플로 검증 완료' :
       failed ? '워크플로 검증 실패' : '검증 결과를 다시 확인해 주세요';
-  const detail = dirty
+  const detail = readOnly
+    ? success ? '저장된 버전과 일치하는 서버 검증 결과입니다.' : '저장된 서버 검증 결과입니다. 이 버전은 조회 전용이며 여기서 다시 검증하거나 수정할 수 없습니다.'
+    : dirty
     ? '아래 결과는 저장된 이전 계획에 대한 것입니다. 초안을 저장한 뒤 다시 검증하세요.'
     : success ? '현재 저장된 버전의 서버 검증을 통과했습니다. 검증만으로 실행되거나 게시되지는 않습니다.'
       : failed ? '서버가 검증 오류를 보고했습니다. 아래 항목을 확인하고 수정한 뒤 다시 검증하세요.'

@@ -171,15 +171,15 @@ export default function WorkflowPlanEditor() {
       <div className={`p-6 space-y-4 ${mode === 'visual' ? 'max-w-[1800px]' : 'max-w-6xl'}`}>
         {error && <InlineAlert type="error" message={error} />}
         {success && <div role="status" className="flex gap-2 text-sm text-green-700"><CheckCircle size={17} />{success}</div>}
-        <InlineAlert type="info" message="실제 서버 Execution Plan v1입니다. 시각 편집은 지원되는 필드만 변경하고, 고급 JSON에서는 전체 계획을 편집할 수 있습니다. 비밀번호·토큰 등 비밀값은 직접 입력하지 마세요(SECRET_REF 사용)." />
+        <InlineAlert type="info" message={readOnly ? "실제 서버 Execution Plan v1의 저장된 내용을 조회합니다. 시각 화면 또는 고급 JSON에서 확인할 수 있습니다." : "실제 서버 Execution Plan v1입니다. 시각 편집은 지원되는 필드만 변경하고, 고급 JSON에서는 전체 계획을 편집할 수 있습니다. 비밀번호·토큰 등 비밀값은 직접 입력하지 마세요(SECRET_REF 사용)."} />
         {readOnly && <InlineAlert type="warning" message="게시되었거나 폐기된 버전은 변경할 수 없습니다. 새 초안 버전을 생성하세요." />}
         {dirty && <InlineAlert type="warning" message="저장되지 않은 변경 사항이 있습니다. 서버 검증 전에 먼저 초안을 저장하세요." />}
-        <section aria-label="초안 작성 안내" className="rounded-xl border border-slate-200 bg-white p-4 space-y-2">
+        <section aria-label={readOnly ? "실행 계획 조회 안내" : "초안 작성 안내"} className="rounded-xl border border-slate-200 bg-white p-4 space-y-2">
           <h2 className="text-sm font-semibold text-slate-800">{readOnly ? "실행 계획 조회" : "초안 작성 순서"}</h2>
-          <p className="text-xs text-slate-600">도구·연결·입력값 설정 → 완료 응답 확인 → 초안 저장 → 서버 검증</p>
+          {!readOnly && <p className="text-xs text-slate-600">도구·연결·입력값 설정 → 완료 응답 확인 → 초안 저장 → 서버 검증</p>}
           <p className="text-xs text-slate-600">실행 단계: {stepCount === null ? "확인 불가" : `${stepCount}개`} · {dirty ? "미저장" : "저장본"} · {dirty || !currentValidation ? "검증 필요" : "현재 저장본 검증 통과"}</p>
           <p className="text-sm font-medium text-indigo-800" data-testid="workflow-editor-next-action">{nextAction}</p>
-          <p className="text-xs text-slate-500">위 안내는 편집 상태를 설명합니다. 실제 게시·실행 가능 여부는 서버의 검증 및 권한 정책에 따릅니다.</p>
+          {!readOnly && <p className="text-xs text-slate-500">위 안내는 편집 상태를 설명합니다. 실제 게시·실행 가능 여부는 서버의 검증 및 권한 정책에 따릅니다.</p>}
         </section>
         <div className="flex gap-2" role="group" aria-label="편집 방식">
           <button type="button" aria-pressed={mode === 'visual'} className={`rounded-md border px-3 py-2 text-sm ${mode === 'visual' ? 'bg-indigo-50 border-indigo-500 text-indigo-700' : 'border-slate-300'}`} onClick={() => setMode('visual')}>시각 편집</button>
@@ -204,6 +204,7 @@ export default function WorkflowPlanEditor() {
             status={version.validation_status}
             contentHash={version.content_hash}
             dirty={dirty}
+            readOnly={readOnly}
           />
         )}
       </div>
