@@ -390,6 +390,72 @@ export function addGuidedToolStepToPlan(
   return next
 }
 
+/** New flat LOOP only: never adopt existing steps into a different execution scope. */
+export function guidedLoopCapacity(plan: Plan): number {
+  const steps = getVisualSteps(plan)
+  const limits = object(plan.limits)
+  const maxSteps = limits?.max_steps
+  const maxLoops = limits?.max_loop_iterations
+  if (!steps || steps.some(step => step.type === "LOOP") ||
+      typeof maxSteps !== "number" || !Number.isInteger(maxSteps) || maxSteps < 1 || maxSteps > 100 ||
+      typeof maxLoops !== "number" || !Number.isInteger(maxLoops) || maxLoops < 1 || maxLoops > 500)
+    return 0
+  // Existing top-level steps + new parent + one body instance per iteration.
+  return Math.max(0, Math.min(maxLoops, maxSteps - steps.length - 1))
+}
+
+export function addGuidedForEachLoop(plan: Plan, options: {
+  toolVersionId: string; toolName: string; inputName: string;
+  itemArgument: string; maxIterations: number; createInput: boolean;
+}): Plan {
+  const steps = getVisualSteps(plan)
+  const inputs = object(plan.inputs)
+  const { toolVersionId, toolName, inputName, itemArgument, maxIterations, createInput } = options
+  const safeName = (name: string) => /^[a-zA-Z_][a-zA-Z0-9_-]{0,127}$/.test(name) &&
+    !["__proto__", "constructor", "prototype"].includes(name)
+  if (!steps || !inputs || !toolVersionId ||
+      !safeName(inputName) || !itemArgument.trim() || itemArgument !== itemArgument.trim() ||
+      ["__proto__", "constructor", "prototype"].includes(itemArgument) ||
+      !Number.isInteger(maxIterations) || maxIterations < 1 || maxIterations > guidedLoopCapacity(plan)) return plan
+  const exists = Object.prototype.hasOwnProperty.call(inputs, inputName)
+  const input = exists ? object(inputs[inputName]) : null
+  if (createInput ? exists : (!input || input.type !== "array" || input.required !== true || input.secret === true))
+    return plan
+  let n = steps.length + 1
+  while (steps.some(step => step.id === `loop_${n}` || step.id === `loop_${n}_body`)) n++
+  const id = `loop_${n}`
+  const bodyId = `${id}_body`
+  const loop: Step = {
+    id, name: `목록 반복 ${n}`, type: "LOOP", required: true, depends_on: [],
+    when: null, timeout_seconds: 30, on_error: "FAIL_EXECUTION",
+    config: { mode: "FOR_EACH", max_iterations: maxIterations,
+      collection: { kind: "PLAN_INPUT", path: `/${pointerToken(inputName)}` }, body_step_ids: [bodyId] },
+  }
+  const body: Step = {
+    id: bodyId, name: `${toolName.trim().slice(0, 100) || "도구"} 반복 실행`,
+    type: "TOOL", required: true, depends_on: [id], when: null,
+    timeout_seconds: 30, on_error: "FAIL_EXECUTION",
+    config: { tool_version_id: toolVersionId, bindings: { [itemArgument]: { kind: "LOOP_CONTEXT", path: "/item" } } },
+  }
+  return { ...plan, inputs: createInput ? { ...inputs, [inputName]: { type: "array", required: true, secret: false } } : inputs,
+    steps: [...steps, loop, body] }
+}
+
+function LoopLimitEditor({ value, cap, onApply }: { value: number; cap: number; onApply: (value: number) => void }) {
+  const [draft, setDraft] = useState(String(value))
+  const number = Number(draft)
+  const valid = /^\\d+$/.test(draft) && Number.isInteger(number) && number >= 1 && number <= cap
+  return <div className="space-y-1">
+    <label htmlFor="visual-loop-limit-edit" className="block text-xs text-slate-700">최대 반복 횟수 변경</label>
+    <input id="visual-loop-limit-edit" type="number" min={1} max={cap} value={draft}
+      onChange={event => setDraft(event.target.value)} className="w-full rounded border p-2 text-xs" />
+    <button type="button" disabled={!valid || number === value} onClick={() => onApply(number)}
+      className="rounded border px-2 py-1 text-xs disabled:opacity-40">반복 횟수 적용</button>
+    {!valid && <p role="alert" className="text-xs text-amber-800">1~{cap} 사이의 정수를 입력하세요.</p>}
+    <p className="text-xs text-slate-500">전체 단계 수와 반복 한도를 고려한 편집 가능 범위: 1~{cap}. 실행 시간 제한도 적용됩니다.</p>
+  </div>
+}
+
 function toBinding(value: JsonValue | undefined): Binding | null {
   const binding = object(value)
   return binding && typeof binding.kind === "string" ? binding as Binding : null
@@ -488,7 +554,11 @@ export default function WorkflowVisualEditor({
   const [newConditionSource, setNewConditionSource] = useState("")
   const [newApprovalPolicyId, setNewApprovalPolicyId] = useState<string | null>(null)
   const [view, setView] = useState<"graph" | "list">("graph")
-  const [addSection, setAddSection] = useState<"tool" | "condition" | "join" | "approval">("tool")
+  const [addSection, setAddSection] = useState<"tool" | "condition" | "join" | "approval" | "loop">("tool")
+  const [loopInputName, setLoopInputName] = useState("")
+  const [loopNewInput, setLoopNewInput] = useState(false)
+  const [loopArgument, setLoopArgument] = useState("")
+  const [loopLimit, setLoopLimit] = useState("")
   const [responseExpanded, setResponseExpanded] = useState(false)
   const [knownToolOwners, setKnownToolOwners] = useState<Record<string, string>>({})
   const [schemaResult, setSchemaResult] = useState<{ versionId: string; toolId: string; row: MCPToolVersionDto | null } | null>(null)
@@ -539,6 +609,37 @@ export default function WorkflowVisualEditor({
   const responseBodyIds = steps ? loopBodyTemplateIds(steps) : new Set<string>()
   const config = object(active?.config)
   const bindings = active?.type === "TOOL" ? object(config?.bindings) : null
+  const loopCapacity = guidedLoopCapacity(plan)
+  const loopInputOptions = Object.entries(object(plan.inputs) ?? {}).filter(([, definition]) => {
+    const input = object(definition)
+    return input?.type === "array" && input.required === true && input.secret !== true
+  })
+  const loopOptions = selectedTool?.current_version_id ? {
+    toolVersionId: selectedTool.current_version_id, toolName: selectedTool.display_name || selectedTool.remote_name,
+    inputName: loopInputName.trim(), itemArgument: loopArgument.trim(), maxIterations: /^\\d+$/.test(loopLimit) ? Number(loopLimit) : 0,
+    createInput: loopNewInput,
+  } : null
+  const loopCandidate = !readOnly && !toolLoading && selectedTool?.status === "ACTIVE" && loopOptions
+    ? addGuidedForEachLoop(plan, loopOptions) : plan
+  const loopBody = Array.isArray(config?.body_step_ids) ? config.body_step_ids : []
+  const owningLoop = active ? steps?.find(step => step.type === "LOOP" &&
+    Array.isArray(object(step.config)?.body_step_ids) &&
+    (object(step.config)?.body_step_ids as JsonValue[]).includes(active.id)) : undefined
+  const planLoopCap = object(plan.limits)?.max_loop_iterations
+  const planMaxSteps = object(plan.limits)?.max_steps
+  const loopEditCap = steps && loopBody.length && typeof planLoopCap === "number" &&
+    Number.isInteger(planLoopCap) && planLoopCap >= 1 && planLoopCap <= 500 &&
+    typeof planMaxSteps === "number" && Number.isInteger(planMaxSteps) && planMaxSteps >= 1 && planMaxSteps <= 100
+    ? Math.max(0, Math.min(planLoopCap, Math.floor((planMaxSteps - (steps.length - loopBody.length)) / loopBody.length))) : 0
+  const canEditLoopLimit = !readOnly && active?.type === "LOOP" && !owningLoop &&
+    steps?.filter(step => step.type === "LOOP").length === 1 &&
+    (config?.mode === "FOR_EACH" || config?.mode === "WHILE") &&
+    typeof config?.max_iterations === "number" && Number.isInteger(config.max_iterations) &&
+    config.max_iterations >= 1 && loopEditCap > 0 &&
+    loopBody.every(id => typeof id === "string" && steps?.some(step => step.id === id &&
+      ["TOOL", "CONDITION", "JOIN"].includes(step.type) &&
+      step.depends_on.every(dep => dep === active.id || loopBody.includes(dep)))) &&
+    new Set(loopBody).size === loopBody.length
   const pinnedVersionId = active?.type === "TOOL" && typeof config?.tool_version_id === "string" ? config.tool_version_id : ""
   const pinnedToolId = pinnedVersionId ? ((Object.prototype.hasOwnProperty.call(knownToolOwners, pinnedVersionId) ? knownToolOwners[pinnedVersionId] : undefined) ??
     tools.find(tool => tool.current_version_id === pinnedVersionId)?.id ?? "") : ""
@@ -623,6 +724,16 @@ export default function WorkflowVisualEditor({
     setWarning(
       "도구 단계가 추가되었습니다. 입력 바인딩·완료 응답을 확인한 후 초안 저장·서버 검증하세요.",
     )
+  }
+  const addLoop = () => {
+    if (readOnly || !selectedTool?.current_version_id || loopCandidate === plan) return
+    const nextSteps = getVisualSteps(loopCandidate)!
+    setKnownToolOwners(previous => ({ ...previous, [selectedTool.current_version_id!]: selectedTool.id }))
+    onChange(loopCandidate)
+    setSelected(nextSteps[nextSteps.length - 2].id)
+    setLoopArgument("")
+    setLoopLimit("")
+    setWarning("독립 반복 단계와 본문 도구를 추가했습니다. 입력값·완료 응답·실행 한도를 확인한 뒤 저장 및 서버 검증하세요.")
   }
   const addJoin = () => {
     if (!steps?.length || readOnly) return
@@ -755,13 +866,14 @@ export default function WorkflowVisualEditor({
       <aside className="min-w-0 p-3 xl:p-4 border-b xl:border-b-0 xl:border-r border-slate-200 bg-slate-50 space-y-3 xl:max-h-[min(80vh,920px)] xl:overflow-y-auto" aria-label="단계 추가 및 완료 응답">
         <h2 className="font-semibold text-sm text-slate-800">단계 추가</h2>
         <p className="text-xs text-slate-500">추가할 단계 종류를 선택하세요. 설정은 선택한 종류만 표시됩니다.</p>
-        {!readOnly && steps.length === 0 && <p className="rounded-md border border-indigo-100 bg-indigo-50 p-2 text-xs text-indigo-800">처음이라면 도구를 하나 선택하고 단계 추가를 누르세요. 필요에 따라 조건·합류·승인 단계를 추가할 수 있습니다.</p>}
+        {!readOnly && steps.length === 0 && <p className="rounded-md border border-indigo-100 bg-indigo-50 p-2 text-xs text-indigo-800">처음이라면 도구를 하나 선택하고 단계 추가를 누르세요. 필요에 따라 조건·합류·승인·반복 단계를 추가할 수 있습니다.</p>}
         <div role="group" aria-label="추가할 단계 종류" className="grid grid-cols-2 gap-1">
           {([
             ["tool", "도구"],
             ["condition", "조건"],
             ["join", "합류"],
             ["approval", "승인"],
+            ["loop", "반복"],
           ] as const).map(([kind, label]) => (
             <button key={kind} type="button" aria-pressed={addSection === kind}
               onClick={() => setAddSection(kind)}
@@ -774,8 +886,8 @@ export default function WorkflowVisualEditor({
             </button>
           ))}
         </div>
-        {addSection === "tool" && (
-          <section aria-label="도구 단계 추가 설정" className="space-y-3">
+        {(addSection === "tool" || addSection === "loop") && (
+          <section aria-label={addSection === "loop" ? "반복 단계 추가 설정" : "도구 단계 추가 설정"} className="space-y-3">
         <label htmlFor="visual-tool-search" className="text-xs font-medium text-slate-600 block">
           MCP 도구 검색
         </label>
@@ -835,6 +947,7 @@ export default function WorkflowVisualEditor({
             <p>현재 활성 버전: {selectedTool.current_version_id ? "있음" : "없음"}</p>
           </div>
         )}
+        {addSection === "tool" ? <>
         <label htmlFor="visual-tool-predecessor" className="text-xs font-medium text-slate-600 block">
           이전에 실행할 단계 (선택)
         </label>
@@ -877,6 +990,30 @@ export default function WorkflowVisualEditor({
         <p className="text-xs text-slate-500">
           {readOnly ? "이 버전의 기존 도구와 연결 정보를 조회할 수 있습니다." : "단계를 추가한 뒤 입력 바인딩과 완료 응답을 확인하고 저장·검증해야 실행할 수 있습니다."}
         </p>
+        </> : <div className="space-y-2">
+          <p className="text-xs text-slate-600">목록의 각 항목마다 같은 도구를 순서대로 실행합니다. 기존 단계는 반복 본문으로 옮기지 않습니다.</p>
+          {loopCapacity === 0 && <p className="text-xs text-amber-800">기존 반복이 있거나 실행 단계 한도가 부족합니다. 복합 반복 구성은 고급 JSON에서 확인하세요.</p>}
+          <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={loopNewInput} disabled={readOnly}
+            onChange={event => { setLoopNewInput(event.target.checked); setLoopInputName("") }} />새 필수 배열 입력 정의</label>
+          <label htmlFor="visual-loop-input" className="block text-xs">반복할 배열 입력 이름</label>
+          {loopNewInput ? <input id="visual-loop-input" value={loopInputName} disabled={readOnly}
+            onChange={event => setLoopInputName(event.target.value)} placeholder="예: items" className="w-full rounded border p-2 text-xs" />
+            : <select id="visual-loop-input" value={loopInputName} disabled={readOnly}
+              onChange={event => setLoopInputName(event.target.value)} className="w-full rounded border p-2 text-xs">
+              <option value="">기존 필수 배열 입력 선택</option>
+              {loopInputOptions.map(([name]) => <option key={name} value={name}>{name}</option>)}
+            </select>}
+          <label htmlFor="visual-loop-argument" className="block text-xs">각 항목을 전달할 도구 입력 이름</label>
+          <input id="visual-loop-argument" disabled={readOnly} value={loopArgument}
+            onChange={event => setLoopArgument(event.target.value)} placeholder="예: item" className="w-full rounded border p-2 text-xs" />
+          <label htmlFor="visual-loop-limit" className="block text-xs">최대 반복 횟수 (1~{loopCapacity})</label>
+          <input id="visual-loop-limit" type="number" min={1} max={loopCapacity} disabled={readOnly || loopCapacity === 0}
+            value={loopLimit} onChange={event => setLoopLimit(event.target.value)} className="w-full rounded border p-2 text-xs" />
+          <p className="text-xs text-slate-500">배열 길이가 제한을 초과하면 반복은 실패합니다. 빈 배열은 본문을 실행하지 않습니다. 도구 입력 스키마와 전체 실행 시간은 서버에서 확인해야 합니다.</p>
+          <p className="text-xs text-amber-800">독립 실행 반복을 추가합니다. 기존 단계와 연결하거나 복합 본문·WHILE을 만들려면 고급 JSON을 사용하세요.</p>
+          <button type="button" disabled={loopCandidate === plan} onClick={addLoop}
+            className="w-full rounded bg-indigo-600 p-2 text-sm text-white disabled:opacity-40">목록 반복 단계 추가</button>
+        </div>}
           </section>
         )}
         {addSection === "condition" && (
@@ -919,7 +1056,7 @@ export default function WorkflowVisualEditor({
         {addSection === "join" && (
           <section aria-label="합류 단계 추가 설정" className="space-y-3">
             <p className="text-xs text-slate-600">
-              여러 선행 단계의 결과를 합칠 때 사용합니다. 단계를 추가한 뒤 오른쪽에서 연결과 합류 정책을 설정하세요.
+              서로 독립적인 단계는 실행 한도 내에서 병렬 실행될 수 있습니다. 합류 단계는 여러 선행 단계의 실행 결과를 기다립니다. 합류를 추가한 뒤 연결과 정책을 선택하세요.
             </p>
         <button
           type="button"
@@ -1150,6 +1287,7 @@ export default function WorkflowVisualEditor({
                 </div>
                 <div className="text-xs text-slate-500">
                   <span className="font-mono">{step.id}</span>
+                  {responseBodyIds.has(step.id) && <span className="ml-2 text-violet-700">반복 본문</span>}
                 </div>
                 <div className="flex items-start gap-1.5 text-xs text-slate-600">
                   <Link2 size={13} className="shrink-0" />
@@ -1314,6 +1452,19 @@ export default function WorkflowVisualEditor({
                 )}
               </div>
             )}
+            {owningLoop && <p className="rounded bg-violet-50 p-2 text-xs text-violet-900">반복 본문: {owningLoop.name} · 반복마다 실행되는 단계입니다. 독립 실행 단계가 아닙니다.</p>}
+            {active.type === "LOOP" && <section aria-label="반복 실행 설정" className="rounded-lg border border-violet-200 bg-violet-50/60 p-3 space-y-2 text-xs text-slate-700">
+              <h3 className="text-sm font-semibold text-violet-900">반복 실행 구성</h3>
+              <p>방식: {config?.mode === "FOR_EACH" ? "목록의 각 항목마다" : config?.mode === "WHILE" ? "조건이 참인 동안 (실행 전 판단)" : "확인 불가"}</p>
+              <p>최대 반복 횟수: {typeof config?.max_iterations === "number" ? config.max_iterations : "확인 불가"}</p>
+              <p>본문 단계: {loopBody.length ? loopBody.map(id => steps.find(step => step.id === id)?.name ?? String(id)).join(", ") : "없음"}</p>
+              {config?.mode === "FOR_EACH" && <p>반복 대상: {object(config.collection)?.kind === "PLAN_INPUT" ? String(object(config.collection)?.path ?? "확인 불가") : "고급 참조 (JSON에서 확인)"}</p>}
+              {canEditLoopLimit && typeof config?.max_iterations === "number" && typeof planLoopCap === "number" &&
+                <LoopLimitEditor key={`${active.id}:${config.max_iterations}`} value={config.max_iterations} cap={loopEditCap}
+                  onApply={value => updateConfig(current => ({ ...current, max_iterations: value }))} />}
+              <p>{readOnly ? "저장된 반복 구조입니다." : "본문 소유 관계·반복 방식·조건식 변경은 고급 JSON에서 수행하세요."}</p>
+              {!readOnly && !canEditLoopLimit && <p>이 반복 구성은 안전한 횟수 편집 범위 밖입니다. 고급 JSON에서 확인하세요.</p>}
+            </section>}
             {active.type === "JOIN" && (
               <>
                 <label
@@ -1340,6 +1491,7 @@ export default function WorkflowVisualEditor({
                   <option value="ALL_COMPLETE">모든 단계 완료</option>
                   <option value="ANY_SUCCESS">하나 이상 성공</option>
                 </select>
+                <p className="text-xs text-slate-500">{config?.policy === "ALL_SUCCESS" ? "선행 단계가 모두 성공해야 합류합니다." : config?.policy === "ALL_COMPLETE" ? "성공 여부와 관계없이 모든 선행 단계가 종료되어야 합류합니다." : config?.policy === "ANY_SUCCESS" ? "선행 단계 중 하나 이상 성공해야 합류할 수 있습니다. 실제 실행 판단은 서버 정책에 따릅니다." : "합류 정책을 확인하세요."}</p>
               </>
             )}
             {active.type === "APPROVAL" && (
@@ -1678,7 +1830,7 @@ export default function WorkflowVisualEditor({
                 )}
               </>
             )}
-            {!["TOOL", "JOIN", "CONDITION"].includes(active.type) && (
+            {!["TOOL", "JOIN", "CONDITION", "LOOP"].includes(active.type) && (
               <div className="text-xs rounded-md bg-amber-50 text-amber-900 p-3 flex gap-2">
                 <ShieldAlert size={15} className="shrink-0" />
                 <span>

@@ -2142,3 +2142,8 @@ WorkflowLiveRegistry 및 WorkflowVisualEditor 테스트로 신규 안내와 중�
 ### UX-05B 입력값 안내 회귀
 
 고정 버전 GET/필수·선택 표시/자동 기본값 금지, 미확인 과거 버전 대체 금지, 조회 실패 수동 입력 유지, 리터럴 JSON 명시 적용 및 오류 보존, 게시 버전 편집 절차 숨김을 확인한다. Plan/API/서버 검증 계약은 변경하지 않는다.
+
+
+### UX-05C1 반복 작성 회귀
+
+FOR_EACH 신규 부모 및 본문 canonical 구조, 입력 정의 보존·충돌·secret·필수 배열 제약, max_steps/max_loop_iterations 제한, 기존 LOOP 중복 생성 거부, 명시 클릭만 변경, 기존 LOOP 횟수 편집 범위, 게시 버전 조회 보호를 WorkflowVisualEditor 회귀 테스트로 확인한다. 서버 실행 및 배포는 별도 검증한다.

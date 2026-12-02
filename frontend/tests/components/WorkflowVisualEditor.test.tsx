@@ -3,6 +3,8 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import userEvent from "@testing-library/user-event"
 import WorkflowVisualEditor, {
   addConditionStepToPlan,
+  addGuidedForEachLoop,
+  guidedLoopCapacity,
   addGuidedToolStepToPlan,
   addStepToPlan,
   causesDependencyCycle,
@@ -115,6 +117,103 @@ describe("Canonical visual workflow editor", () => {
   })
 
 
+
+
+  it("constructs a flat FOR_EACH and fresh body with explicit input and bounded limits", () => {
+    const plan = basePlan()
+    const options = { toolVersionId, toolName: "날씨", inputName: "items", itemArgument: "item", maxIterations: 3, createInput: true }
+    const next = addGuidedForEachLoop(plan, options)
+    expect(next.inputs).toEqual({ items: { type: "array", required: true, secret: false } })
+    expect(getVisualSteps(next)).toEqual([
+      expect.objectContaining({ id: "loop_1", type: "LOOP", depends_on: [], config: { mode: "FOR_EACH", max_iterations: 3, collection: { kind: "PLAN_INPUT", path: "/items" }, body_step_ids: ["loop_1_body"] } }),
+      expect.objectContaining({ id: "loop_1_body", type: "TOOL", depends_on: ["loop_1"], config: { tool_version_id: toolVersionId, bindings: { item: { kind: "LOOP_CONTEXT", path: "/item" } } } }),
+    ])
+    expect(next.completion).toEqual(plan.completion)
+    expect(plan.steps).toEqual([])
+    expect(plan.inputs).toEqual({})
+    expect(guidedLoopCapacity(plan)).toBe(19)
+    expect(addGuidedForEachLoop(plan, { ...options, maxIterations: 20 })).toBe(plan)
+    expect(addGuidedForEachLoop(plan, { ...options, maxIterations: 0 })).toBe(plan)
+    expect(addGuidedForEachLoop(plan, { ...options, maxIterations: 1.5 })).toBe(plan)
+    expect(addGuidedForEachLoop(next, options)).toBe(next)
+  })
+
+  it("uses only existing required non-secret array inputs without rewriting definitions", () => {
+    const plan: Plan = { ...basePlan(), inputs: { items: { type: "array", required: true, secret: false }, secret: { type: "array", required: true, secret: true }, optional: { type: "array", required: false } } }
+    const options = { toolVersionId, toolName: "도구", inputName: "items", itemArgument: "item", maxIterations: 2, createInput: false }
+    expect(addGuidedForEachLoop(plan, options).inputs).toBe(plan.inputs)
+    expect(addGuidedForEachLoop(plan, { ...options, createInput: true })).toBe(plan)
+    expect(addGuidedForEachLoop(plan, { ...options, inputName: "secret" })).toBe(plan)
+    expect(addGuidedForEachLoop(plan, { ...options, inputName: "optional" })).toBe(plan)
+    expect(addGuidedForEachLoop(plan, { ...options, inputName: "missing" })).toBe(plan)
+  })
+
+  it("adds a repeat draft only on explicit click and selects the loop parent", async () => {
+    const user = userEvent.setup()
+    const onChange = vi.fn()
+    render(<WorkflowVisualEditor plan={basePlan()} readOnly={false} onChange={onChange} />)
+    await user.click(screen.getByRole("button", { name: "반복", exact: true }))
+    await screen.findByRole("option", { name: /날씨 확인/ })
+    await user.selectOptions(screen.getByLabelText("사용할 MCP 도구"), activeTool.id)
+    await user.click(screen.getByRole("checkbox", { name: "새 필수 배열 입력 정의" }))
+    await user.type(screen.getByLabelText("반복할 배열 입력 이름"), "items")
+    await user.type(screen.getByLabelText("각 항목을 전달할 도구 입력 이름"), "item")
+    const max = screen.getByLabelText(/최대 반복 횟수 \(1~/)
+    fireEvent.change(max, { target: { value: "20" } })
+    const add = screen.getByRole("button", { name: "목록 반복 단계 추가" })
+    expect(add).toBeDisabled()
+    fireEvent.change(max, { target: { value: "3" } })
+    expect(onChange).not.toHaveBeenCalled()
+    await user.click(add)
+    expect(onChange).toHaveBeenCalledTimes(1)
+    expect(getVisualSteps(onChange.mock.calls[0][0])?.[0].type).toBe("LOOP")
+  })
+
+  it("shows a saved loop and edits only the explicit bounded iteration limit", async () => {
+    const user = userEvent.setup()
+    const plan = addGuidedForEachLoop(basePlan(), { toolVersionId, toolName: "날씨", inputName: "items", itemArgument: "item", maxIterations: 3, createInput: true })
+    const onChange = vi.fn()
+    render(<WorkflowVisualEditor plan={plan} readOnly={false} onChange={onChange} />)
+    await user.click(screen.getByRole("button", { name: "목록" }))
+    await user.click(screen.getByRole("button", { name: "목록 반복 1 단계 선택" }))
+    const panel = screen.getByRole("region", { name: "반복 실행 설정" })
+    expect(panel).toHaveTextContent("본문 단계: 날씨 반복 실행")
+    const max = screen.getByLabelText("최대 반복 횟수 변경")
+    fireEvent.change(max, { target: { value: "20" } })
+    expect(screen.getByRole("button", { name: "반복 횟수 적용" })).toBeDisabled()
+    fireEvent.change(max, { target: { value: "4" } })
+    expect(onChange).not.toHaveBeenCalled()
+    await user.click(screen.getByRole("button", { name: "반복 횟수 적용" }))
+    expect(onChange.mock.calls[0][0]).toEqual(updateStepInPlan(plan, "loop_1", step => ({ ...step, config: { ...(step.config as Record<string, JsonValue>), max_iterations: 4 } })))
+  })
+
+
+  it("keeps existing multiple loop structures outside guided editing", async () => {
+    const user = userEvent.setup()
+    const one = addGuidedForEachLoop(basePlan(), { toolVersionId, toolName: "날씨", inputName: "items", itemArgument: "item", maxIterations: 3, createInput: true })
+    const steps = getVisualSteps(one)!
+    const second = { ...steps[0], id: "other_loop", name: "다른 반복", config: { ...(steps[0].config as Record<string, JsonValue>), body_step_ids: ["other_body"] } }
+    const body = { ...steps[1], id: "other_body", depends_on: ["other_loop"] }
+    const plan = { ...one, steps: [...steps, second, body] }
+    const onChange = vi.fn()
+    render(<WorkflowVisualEditor plan={plan} readOnly={false} onChange={onChange} />)
+    await user.click(screen.getByRole("button", { name: "목록" }))
+    await user.click(screen.getByRole("button", { name: "목록 반복 1 단계 선택" }))
+    expect(screen.queryByRole("button", { name: "반복 횟수 적용" })).not.toBeInTheDocument()
+    expect(onChange).not.toHaveBeenCalled()
+  })
+
+  it("shows immutable loop information without an iteration edit control", async () => {
+    const user = userEvent.setup()
+    const plan = addGuidedForEachLoop(basePlan(), { toolVersionId, toolName: "날씨", inputName: "items", itemArgument: "item", maxIterations: 3, createInput: true })
+    const onChange = vi.fn()
+    render(<WorkflowVisualEditor plan={plan} readOnly={true} onChange={onChange} />)
+    await user.click(screen.getByRole("button", { name: "목록" }))
+    await user.click(screen.getByRole("button", { name: "목록 반복 1 단계 선택" }))
+    expect(screen.getByRole("region", { name: "반복 실행 설정" })).toHaveTextContent("최대 반복 횟수: 3")
+    expect(screen.queryByRole("button", { name: "반복 횟수 적용" })).not.toBeInTheDocument()
+    expect(onChange).not.toHaveBeenCalled()
+  })
 
   it("shows exact pinned schema fields without adding defaults or modifying the plan", async () => {
     const user = userEvent.setup()
