@@ -152,7 +152,7 @@ describe("Canonical visual workflow editor", () => {
     const user = userEvent.setup()
     const onChange = vi.fn()
     render(<WorkflowVisualEditor plan={basePlan()} readOnly={false} onChange={onChange} />)
-    await user.click(screen.getByRole("button", { name: "반복", exact: true }))
+    await user.click(screen.getByRole("button", { name: /^반복$/ }))
     await screen.findByRole("option", { name: /날씨 확인/ })
     await user.selectOptions(screen.getByLabelText("사용할 MCP 도구"), activeTool.id)
     await user.click(screen.getByRole("checkbox", { name: "새 필수 배열 입력 정의" }))
