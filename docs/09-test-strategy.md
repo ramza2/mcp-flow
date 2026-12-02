@@ -2137,3 +2137,8 @@ environment-specific inventory.
 ### UX-05A 작성 흐름 회귀
 
 WorkflowLiveRegistry 및 WorkflowVisualEditor 테스트로 신규 안내와 중복 등록 차단, 미저장 변경 폐기 확인 및 취소, 불일치 VALID 보고서 성공 표시 금지, 선택 단계 다음 도구 추가 준비 시 Plan 무변경 및 명시 추가 후 선행 관계, immutable 버전 편집 차단을 검증한다. 실행 엔진 및 API 계약은 변경하지 않는다.
+
+
+### UX-05B 입력값 안내 회귀
+
+고정 버전 GET/필수·선택 표시/자동 기본값 금지, 미확인 과거 버전 대체 금지, 조회 실패 수동 입력 유지, 리터럴 JSON 명시 적용 및 오류 보존, 게시 버전 편집 절차 숨김을 확인한다. Plan/API/서버 검증 계약은 변경하지 않는다.
