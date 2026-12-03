@@ -564,6 +564,31 @@ describe('Workflow real registry — no mock IDs or pretend save', () => {
     expect(validateWorkflowVersion).not.toHaveBeenCalled();
   });
 
+  it('navigates from a current validation issue to its exact step without changing the plan or writing', async () => {
+    const user = userEvent.setup();
+    const plan = { ...version.plan_definition, steps: [
+      { id: 'first', name: '첫 도구', type: 'TOOL', depends_on: [], config: { bindings: {} } },
+      { id: 'second', name: '결과 정리', type: 'TOOL', depends_on: ['first'], config: { bindings: {} } },
+    ] };
+    vi.mocked(getWorkflowVersion).mockResolvedValue({
+      ...version, plan_definition: plan, validation_report: { valid: false, content_hash: 'hash',
+        errors: [{ code: 'PLAN_BINDING_INVALID', step_id: 'second', message: 'STEP_OUTPUT invalid' }] },
+    });
+    renderWithRouter(<WorkflowPlanEditor />, {
+      path: '/workflows/:workflowId/versions/:versionId/edit',
+      route: `/workflows/${wfId}/versions/${vId}/edit`,
+    });
+    await user.click(await screen.findByRole('button', { name: '고급 JSON' }));
+    await user.click(screen.getByRole('button', { name: '해당 단계로 이동: 결과 정리' }));
+    expect(await screen.findByRole('textbox', { name: '단계 이름' })).toHaveValue('결과 정리');
+    expect(screen.getByRole('button', { name: '초안 저장' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: '고급 JSON' }));
+    expect(screen.getByRole('textbox', { name: '실행 계획 JSON' })).toHaveValue(JSON.stringify(plan, null, 2));
+    expect(saveWorkflowPlan).not.toHaveBeenCalled();
+    expect(validateWorkflowVersion).not.toHaveBeenCalled();
+    expect(publishWorkflowVersion).not.toHaveBeenCalled();
+  });
+
   it('uses the server validator only for unchanged DRAFT, without publishing', async () => {
     const user = userEvent.setup();
     renderWithRouter(<WorkflowPlanEditor />, {

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from "react"
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
 import {
   CheckSquare,
   ChevronDown,
@@ -619,6 +619,7 @@ interface Props {
   plan: Plan
   onChange: (plan: Plan) => void
   readOnly: boolean
+  focusStep?: { id: string; request: number } | null
 }
 
 /** Visual projection of the canonical Plan. Never rebuild unknown config or step fields. */
@@ -626,6 +627,7 @@ export default function WorkflowVisualEditor({
   plan,
   onChange,
   readOnly,
+  focusStep,
 }: Props) {
   const steps = useMemo(() => getVisualSteps(plan), [plan])
   const [selected, setSelected] = useState<string | null>(null)
@@ -647,6 +649,15 @@ export default function WorkflowVisualEditor({
   const [joinPolicy, setJoinPolicy] = useState("ALL_SUCCESS")
   const [newApprovalPolicyId, setNewApprovalPolicyId] = useState<string | null>(null)
   const [view, setView] = useState<"graph" | "list">("graph")
+  const settingsRef = useRef<HTMLElement>(null)
+  const handledFocus = useRef<typeof focusStep>(null)
+  useEffect(() => {
+    if (!focusStep || focusStep === handledFocus.current || !steps?.some(step => step.id === focusStep.id)) return
+    handledFocus.current = focusStep
+    setSelected(focusStep.id)
+    setView("list")
+    settingsRef.current?.focus()
+  }, [focusStep, steps])
   const [addSection, setAddSection] = useState<"tool" | "condition" | "join" | "approval" | "loop">("tool")
   const [loopInputName, setLoopInputName] = useState("")
   const [loopNewInput, setLoopNewInput] = useState(false)
@@ -1416,6 +1427,7 @@ export default function WorkflowVisualEditor({
 
       <aside
         className="p-4 border-t lg:border-t-0 lg:border-l border-slate-200 space-y-4"
+        ref={settingsRef} tabIndex={-1}
         aria-label="단계 설정"
       >
         {!active ? (

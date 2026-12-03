@@ -1,8 +1,10 @@
 import { render, screen } from '@testing-library/react';
 import type { JsonValue } from '@/api/types';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import userEvent from '@testing-library/user-event';
 import WorkflowValidationReport, {
   isCurrentWorkflowValidation,
+  workflowValidationLabel,
 } from '@/screens/build/WorkflowValidationReport';
 
 const hash = 'saved-plan-hash';
@@ -80,9 +82,67 @@ describe('Workflow validation result — Korean beginner view', () => {
     expect(screen.queryByText('워크플로 검증 실패')).not.toBeInTheDocument();
   });
 
+  it('uses actual server code and exact step_id, not guessed paths', async () => {
+    const user = userEvent.setup();
+    const onFocusStep = vi.fn();
+    const report: Record<string, JsonValue> = { valid: false, content_hash: hash, errors: [
+      { code: 'PLAN_BINDING_INVALID', message: 'STEP_OUTPUT must be an ancestor', step_id: 'b' },
+      { code: 'PLAN_DEPENDENCY_MISSING', message: 'missing', step_id: 'missing' },
+      { code: 'FUTURE_CODE', message: 'unknown', path: '/steps/0' },
+    ] };
+    render(<WorkflowValidationReport report={report} status="INVALID" contentHash={hash} dirty={false}
+      steps={[{ id: 'b', name: '결과 정리' }]} onFocusStep={onFocusStep} />);
+    expect(screen.getByText('입력값 또는 이전 단계 결과 참조를 확인하세요.')).toBeInTheDocument();
+    expect(screen.getByText('오류 단계: 결과 정리 (b)')).toBeInTheDocument();
+    expect(screen.getByText('PLAN_BINDING_INVALID')).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: /해당 단계로 이동/ })).toHaveLength(1);
+    await user.click(screen.getByRole('button', { name: '해당 단계로 이동: 결과 정리' }));
+    expect(onFocusStep).toHaveBeenCalledTimes(1);
+    expect(onFocusStep).toHaveBeenCalledWith('b');
+  });
+
+  it('suppresses remediation links for old, dirty, published or ambiguous reports', () => {
+    const report = { valid: false, content_hash: hash, errors: [{ code: 'PLAN_LIMIT_EXCEEDED', message: 'limit', step_id: 'x' }] };
+    const steps = [{ id: 'x', name: '단계' }];
+    const onFocusStep = vi.fn(), onOpenJson = vi.fn();
+    const props = { report, status: 'INVALID' as const, contentHash: hash, steps, onFocusStep, onOpenJson };
+    const { rerender } = render(<WorkflowValidationReport {...props} dirty={true} />);
+    expect(screen.queryByRole('button', { name: /해당 단계로 이동|고급 JSON 확인/ })).not.toBeInTheDocument();
+    rerender(<WorkflowValidationReport {...props} dirty={false} contentHash="old" />);
+    expect(screen.queryByText('워크플로 검증 실패')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /해당 단계로 이동|고급 JSON 확인/ })).not.toBeInTheDocument();
+    rerender(<WorkflowValidationReport {...props} dirty={false} readOnly />);
+    expect(screen.queryByRole('button', { name: /해당 단계로 이동|고급 JSON 확인/ })).not.toBeInTheDocument();
+    rerender(<WorkflowValidationReport {...props} dirty={false} steps={[...steps, ...steps]} />);
+    expect(screen.queryByRole('button', { name: /해당 단계로 이동/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '고급 JSON 확인' })).toBeInTheDocument();
+    expect(onFocusStep).not.toHaveBeenCalled();
+  });
+
+  it('distinguishes unvalidated, current failure, stale and dirty status', () => {
+    const report = { valid: false, content_hash: hash };
+    expect(workflowValidationLabel('INVALID', null, hash, false)).toBe('미검증');
+    expect(workflowValidationLabel('INVALID', report, hash, false)).toBe('실패');
+    expect(workflowValidationLabel('INVALID', report, 'new', false)).toBe('결과 확인 필요');
+    expect(workflowValidationLabel('INVALID', report, hash, true)).toBe('미저장 변경 사항');
+    expect(workflowValidationLabel('VALID', successReport, hash, false)).toBe('통과');
+  });
+
+  it('allows expanding every issue and labels skipped checks honestly', async () => {
+    const user = userEvent.setup();
+    const report = { valid: false, content_hash: hash, checks: { static_plan: 'SKIPPED' }, errors: Array.from({ length: 7 }, (_, i) => ({ code: 'PLAN_SCHEMA_INVALID', message: 'issue ' + i })) };
+    render(<WorkflowValidationReport report={report} status="INVALID" contentHash={hash} dirty={false} />);
+    expect(screen.getByText('미검사')).toBeInTheDocument();
+    expect(screen.queryByText('issue 6')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '나머지 2건 보기' }));
+    expect(screen.getByText('issue 6')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '오류 목록 접기' }));
+    expect(screen.queryByText('issue 6')).not.toBeInTheDocument();
+  });
+
   it('supports sparse/unknown server report shapes without throwing', () => {
     render(<WorkflowValidationReport report={{ valid: false, unexpected: null }} status="INVALID" contentHash={hash} dirty={false} />);
-    expect(screen.getByText('워크플로 검증 실패')).toBeInTheDocument();
+    expect(screen.getByText('검증 결과를 다시 확인해 주세요')).toBeInTheDocument();
     expect(screen.queryByLabelText('서버 검증 항목')).not.toBeInTheDocument();
   });
 });
