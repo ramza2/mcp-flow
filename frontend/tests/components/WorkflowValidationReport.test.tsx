@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import userEvent from '@testing-library/user-event';
 import WorkflowValidationReport, {
   isCurrentWorkflowValidation,
+  missingRequiredBindingField,
   workflowValidationLabel,
 } from '@/screens/build/WorkflowValidationReport';
 
@@ -99,6 +100,43 @@ describe('Workflow validation result — Korean beginner view', () => {
     await user.click(screen.getByRole('button', { name: '해당 단계로 이동: 결과 정리' }));
     expect(onFocusStep).toHaveBeenCalledTimes(1);
     expect(onFocusStep).toHaveBeenCalledWith('b');
+  });
+
+  it('names missing required binding fields and focuses the affected step', async () => {
+    const user = userEvent.setup();
+    const onFocusStep = vi.fn();
+    expect(missingRequiredBindingField({
+      code: 'PLAN_BINDING_INVALID',
+      message: "required field='pet_id' binding이 없습니다.",
+      step_id: 'get_pet',
+      details: { missing_field: 'pet_id', step_id: 'get_pet' },
+    })).toBe('pet_id');
+    expect(missingRequiredBindingField({
+      code: 'PLAN_BINDING_INVALID',
+      message: "required field='owner_id' binding이 없습니다.",
+    })).toBe('owner_id');
+    expect(missingRequiredBindingField({
+      code: 'PLAN_BINDING_INVALID',
+      message: 'STEP_OUTPUT must be an ancestor',
+    })).toBeNull();
+
+    const report: Record<string, JsonValue> = {
+      valid: false,
+      content_hash: hash,
+      errors: [{
+        code: 'PLAN_BINDING_INVALID',
+        message: "required field='pet_id' binding이 없습니다.",
+        step_id: 'get_pet',
+        details: { missing_field: 'pet_id', step_id: 'get_pet', reason: 'required_binding_missing' },
+      }],
+    };
+    render(<WorkflowValidationReport report={report} status="INVALID" contentHash={hash} dirty={false}
+      steps={[{ id: 'get_pet', name: '반려동물 조회' }]} onFocusStep={onFocusStep} />);
+    expect(screen.getByText('누락된 필수 입력: pet_id')).toBeInTheDocument();
+    expect(screen.getByText(/누락된 필수 입력 "pet_id"/)).toBeInTheDocument();
+    expect(screen.getByText('오류 단계: 반려동물 조회 (get_pet)')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '해당 단계로 이동: 반려동물 조회' }));
+    expect(onFocusStep).toHaveBeenCalledWith('get_pet');
   });
 
   it('suppresses remediation links for old, dirty, published or ambiguous reports', () => {
