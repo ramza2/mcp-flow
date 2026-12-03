@@ -11,6 +11,7 @@ vi.mock('@/api/workflows', () => ({
   listWorkflows: vi.fn(),
   createWorkflow: vi.fn(),
   getWorkflow: vi.fn(),
+  getWorkflowExecutionAuthorization: vi.fn(),
   listWorkflowVersions: vi.fn(),
   createWorkflowVersion: vi.fn(),
   getWorkflowVersion: vi.fn(),
@@ -23,7 +24,7 @@ vi.mock('@/api/workflows', () => ({
 vi.mock('@/api/mcp', () => ({ listMCPTools: vi.fn(), getToolVersion: vi.fn().mockRejectedValue(new Error('fixture schema unavailable')) }));
 
 import {
-  listWorkflows, createWorkflow, getWorkflow, listWorkflowVersions,
+  listWorkflows, createWorkflow, getWorkflow, getWorkflowExecutionAuthorization, listWorkflowVersions,
   createWorkflowVersion, getWorkflowVersion, saveWorkflowPlan, validateWorkflowVersion, publishWorkflowVersion,
   changeWorkflowStatus, createWorkflowExecution,
   type WorkflowDto, type WorkflowVersionDto,
@@ -77,6 +78,10 @@ describe('Workflow real registry — no mock IDs or pretend save', () => {
     });
     vi.mocked(createWorkflowVersion).mockResolvedValue(version);
     vi.mocked(createWorkflow).mockResolvedValue(workflow);
+    vi.mocked(getWorkflowExecutionAuthorization).mockResolvedValue({
+      allowed: true,
+      reason_code: 'ALLOWED',
+    });
     vi.mocked(changeWorkflowStatus).mockResolvedValue({ ...workflow, status: 'ACTIVE', lock_version: 2 });
     vi.mocked(createWorkflowExecution).mockResolvedValue({
       id: execId, status: 'QUEUED', source_type: 'WORKFLOW_VERSION', trigger_type: 'MANUAL',

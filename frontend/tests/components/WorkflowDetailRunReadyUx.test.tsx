@@ -7,10 +7,12 @@ import { ApiError } from '@/api/client';
 import {
   activateDisabledReason,
   buildWorkflowRunReadySteps,
+  canManuallyRunWorkflow,
   formatWorkflowRunSubmitError,
   nextWorkflowRunReadyAction,
   publishDisabledReason,
   runDisabledReason,
+  workflowExecutionAuthGuidance,
   WORKFLOW_RUN_READY_FLOW_LABEL,
 } from '@/screens/build/workflowRunReadyUx';
 import { renderWithRouter } from '../test-utils';
@@ -23,6 +25,7 @@ const mocks = vi.hoisted(() => ({
   publishWorkflowVersion: vi.fn(),
   changeWorkflowStatus: vi.fn(),
   createWorkflowExecution: vi.fn(),
+  getWorkflowExecutionAuthorization: vi.fn(),
 }));
 
 vi.mock('@/api/workflows', () => ({
@@ -33,6 +36,7 @@ vi.mock('@/api/workflows', () => ({
   publishWorkflowVersion: mocks.publishWorkflowVersion,
   changeWorkflowStatus: mocks.changeWorkflowStatus,
   createWorkflowExecution: mocks.createWorkflowExecution,
+  getWorkflowExecutionAuthorization: mocks.getWorkflowExecutionAuthorization,
 }));
 
 const wfId = '11111111-1111-4111-8111-111111111111';
@@ -73,6 +77,31 @@ const draftVersion = {
   updated_at: '2026-11-18T00:00:00.000Z',
 };
 
+const published = {
+  ...draftVersion,
+  status: 'PUBLISHED' as const,
+  validation_status: 'VALID' as const,
+  validation_report: { valid: true, content_hash: 'hash-1', issues: [] },
+};
+
+const activeWorkflow = {
+  ...workflow,
+  status: 'ACTIVE' as const,
+  current_version_id: vId,
+};
+
+function seedActivePublished() {
+  mocks.getWorkflow.mockResolvedValue(activeWorkflow);
+  mocks.getWorkflowVersion.mockResolvedValue(published);
+  mocks.listWorkflowVersions.mockResolvedValue({
+    items: [published],
+    page: 1,
+    page_size: 100,
+    total: 1,
+    has_next: false,
+  });
+}
+
 beforeEach(() => {
   Object.values(mocks).forEach((fn) => fn.mockReset());
   mocks.getWorkflow.mockResolvedValue(workflow);
@@ -85,6 +114,10 @@ beforeEach(() => {
   });
   mocks.getWorkflowVersion.mockResolvedValue(draftVersion);
   mocks.createWorkflowExecution.mockResolvedValue({ id: '44444444-4444-4444-8444-444444444444' });
+  mocks.getWorkflowExecutionAuthorization.mockResolvedValue({
+    allowed: true,
+    reason_code: 'ALLOWED',
+  });
 });
 
 afterEach(() => vi.restoreAllMocks());
@@ -115,12 +148,13 @@ describe('workflowRunReadyUx helpers', () => {
     ).toMatch(/ACTIVE/);
   });
 
-  it('marks ACTIVE+published as runnable ready, never as execution completed', () => {
+  it('marks ACTIVE+published+allowed as runnable ready, never as execution completed', () => {
     const ready = buildWorkflowRunReadySteps({
       hasDraft: false,
       draftValidated: false,
       hasPublishedValid: true,
       isActive: true,
+      authAllowed: true,
     });
     const runStep = ready.find((step) => step.id === 'run');
     expect(runStep?.done).toBe(false);
@@ -131,6 +165,47 @@ describe('workflowRunReadyUx helpers', () => {
     expect(next?.message).toMatch(/실행 가능/);
     expect(next?.message).toMatch(/완료로 추정하지/);
     expect(next?.message).not.toMatch(/실행 완료|실행이 끝났/);
+  });
+
+  it('fail-closes run ready while auth is loading or denied', () => {
+    expect(
+      canManuallyRunWorkflow({
+        lifecycleReady: true,
+        authProbe: { status: 'loading' },
+      }),
+    ).toBe(false);
+    expect(
+      canManuallyRunWorkflow({
+        lifecycleReady: true,
+        authProbe: { status: 'denied', reason_code: 'PERMISSION_MISSING' },
+      }),
+    ).toBe(false);
+    expect(
+      canManuallyRunWorkflow({
+        lifecycleReady: true,
+        authProbe: { status: 'allowed', reason_code: 'ALLOWED' },
+      }),
+    ).toBe(true);
+    expect(
+      workflowExecutionAuthGuidance({ status: 'denied', reason_code: 'PERMISSION_MISSING' })
+        ?.message,
+    ).toMatch(/workflow\.execute/);
+    expect(
+      workflowExecutionAuthGuidance({ status: 'denied', reason_code: 'RESOURCE_GRANT_MISSING' })
+        ?.message,
+    ).toMatch(/WORKFLOW/);
+    expect(
+      workflowExecutionAuthGuidance({ status: 'denied', reason_code: 'OTHER_CODE' })?.message,
+    ).toMatch(/OTHER_CODE/);
+    expect(
+      runDisabledReason({
+        busy: false,
+        canRun: false,
+        workflowStatus: 'ACTIVE',
+        hasPublishedValid: true,
+        authProbe: { status: 'loading' },
+      }),
+    ).toMatch(/권한 확인/);
   });
 
   it('formats run submit errors for 403, conflict, and uncertain 5xx/network', () => {
@@ -186,27 +261,76 @@ describe('WorkflowDetail run-ready banners', () => {
     expect(screen.getByRole('button', { name: '수동 실행' })).toBeDisabled();
   });
 
-  it('keeps form/idempotency run path and surfaces network uncertainty without claiming success', async () => {
-    const published = {
-      ...draftVersion,
-      status: 'PUBLISHED' as const,
-      validation_status: 'VALID' as const,
-      validation_report: { valid: true, content_hash: 'hash-1', issues: [] },
-    };
-    const active = {
-      ...workflow,
-      status: 'ACTIVE' as const,
-      current_version_id: vId,
-    };
-    mocks.getWorkflow.mockResolvedValue(active);
-    mocks.getWorkflowVersion.mockResolvedValue(published);
-    mocks.listWorkflowVersions.mockResolvedValue({
-      items: [published],
-      page: 1,
-      page_size: 100,
-      total: 1,
-      has_next: false,
+  it('keeps run disabled while authorization is loading even if lifecycle ready', async () => {
+    seedActivePublished();
+    let resolveAuth: (value: { allowed: boolean; reason_code: string }) => void = () => {};
+    mocks.getWorkflowExecutionAuthorization.mockReturnValue(
+      new Promise((resolve) => {
+        resolveAuth = resolve;
+      }),
+    );
+    renderWithRouter(<WorkflowDetail />, {
+      path: '/workflows/:workflowId',
+      route: `/workflows/${wfId}`,
     });
+    expect(await screen.findByRole('button', { name: '수동 실행' })).toBeDisabled();
+    expect(await screen.findByTestId('workflow-execution-auth-guidance')).toHaveTextContent(
+      /권한을 확인하는 중/,
+    );
+    expect(screen.getByTestId('workflow-run-ready-step-run')).toHaveAttribute('data-ready', 'false');
+    resolveAuth({ allowed: true, reason_code: 'ALLOWED' });
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '수동 실행' })).not.toBeDisabled(),
+    );
+    expect(screen.getByTestId('workflow-run-ready-step-run')).toHaveAttribute('data-ready', 'true');
+    expect(screen.getByTestId('workflow-run-ready-step-run')).toHaveAttribute('data-done', 'false');
+  });
+
+  it('denies run on RESOURCE_GRANT_MISSING and offers admin guidance + retry', async () => {
+    seedActivePublished();
+    mocks.getWorkflowExecutionAuthorization.mockResolvedValue({
+      allowed: false,
+      reason_code: 'RESOURCE_GRANT_MISSING',
+    });
+    const user = userEvent.setup();
+    renderWithRouter(<WorkflowDetail />, {
+      path: '/workflows/:workflowId',
+      route: `/workflows/${wfId}`,
+    });
+    expect(await screen.findByTestId('workflow-execution-auth-guidance')).toHaveTextContent(
+      /WORKFLOW/,
+    );
+    expect(screen.getByRole('button', { name: '수동 실행' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '역할 기능·Workflow 접근 권한' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '사용자별 도구·Workflow 접근 권한' })).toBeInTheDocument();
+    mocks.getWorkflowExecutionAuthorization.mockResolvedValue({
+      allowed: true,
+      reason_code: 'ALLOWED',
+    });
+    await user.click(screen.getByTestId('workflow-execution-auth-retry'));
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '수동 실행' })).not.toBeDisabled(),
+    );
+  });
+
+  it('fail-closes on auth probe error and blocks stale open dialog', async () => {
+    seedActivePublished();
+    mocks.getWorkflowExecutionAuthorization.mockRejectedValue(
+      new ApiError({ status: 0, code: 'NETWORK_ERROR', message: 'Network request failed' }),
+    );
+    renderWithRouter(<WorkflowDetail />, {
+      path: '/workflows/:workflowId',
+      route: `/workflows/${wfId}`,
+    });
+    expect(await screen.findByTestId('workflow-execution-auth-guidance')).toHaveTextContent(
+      /권한 다시 확인/,
+    );
+    expect(screen.getByRole('button', { name: '수동 실행' })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: '실행 확정' })).not.toBeInTheDocument();
+  });
+
+  it('keeps form/idempotency run path and surfaces network uncertainty without claiming success', async () => {
+    seedActivePublished();
     mocks.createWorkflowExecution.mockRejectedValue(
       new ApiError({
         status: 0,
@@ -239,25 +363,7 @@ describe('WorkflowDetail run-ready banners', () => {
   });
 
   it('on 5xx keeps idempotency key but prioritizes execution-history check over retry', async () => {
-    const published = {
-      ...draftVersion,
-      status: 'PUBLISHED' as const,
-      validation_status: 'VALID' as const,
-      validation_report: { valid: true, content_hash: 'hash-1', issues: [] },
-    };
-    mocks.getWorkflow.mockResolvedValue({
-      ...workflow,
-      status: 'ACTIVE' as const,
-      current_version_id: vId,
-    });
-    mocks.getWorkflowVersion.mockResolvedValue(published);
-    mocks.listWorkflowVersions.mockResolvedValue({
-      items: [published],
-      page: 1,
-      page_size: 100,
-      total: 1,
-      has_next: false,
-    });
+    seedActivePublished();
     mocks.createWorkflowExecution.mockRejectedValue(
       new ApiError({ status: 503, code: 'UNAVAILABLE', message: 'Service Unavailable' }),
     );

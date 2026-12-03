@@ -2165,3 +2165,7 @@ FOR_EACH 신규 부모 및 본문 canonical 구조, 입력 정의 보존·충돌
 ### UX-05F1 관리자 Workflow 접근 권한 UI 회귀
 
 사용자/역할 ResourceGrantEditor에서 WORKFLOW grant 조회·생성·회수, PRIVATE Workflow 표시, `listWorkflows` 페이지네이션, 중복 부여 방지, 명시적 해제 확인, 403/409 안내, 다른 `resource_type` grant 불변, MCP_TOOL·SafeReadOnlyGrantPicker 회귀를 검증한다. Backend API·권한 정책·DB migration 및 실행 준비 상태 연동은 변경하지 않는다.
+
+### UX-05F2 Workflow 실행 권한 안내 회귀
+
+`GET /workflows/{id}/execution-authorization`에서 직접/역할 grant 허용, 기능·grant 누락, 비활성 사용자, 권한 회수, 인증 실패, 미존재 Workflow, GET 쓰기 부작용 없음을 검증한다. Frontend는 loading/error/denied/allowed·stale 차단·수동 실행 비활성, lifecycle·실행 입력·Idempotency·권한 회귀를 Vitest로 확인한다. 실행 생성 preflight·권한 정책 자체는 변경하지 않는다.

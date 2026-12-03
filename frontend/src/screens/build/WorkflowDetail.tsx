@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { ArrowLeft, CheckCircle2, Circle, Eye, Pencil, Play, Plus, Power, Rocket } from 'lucide-react';
 import StatusBadge, { VersionBadge } from '../../components/ui/StatusBadge';
@@ -7,8 +7,9 @@ import Button from '../../components/ui/Button';
 import Dialog, { ConfirmDialog } from '../../components/ui/Dialog';
 import DataTable, { Column } from '../../components/ui/DataTable';
 import { EmptyState, ErrorState, InlineAlert, LoadingSkeleton } from '../../components/ui/EmptyState';
-import { changeWorkflowStatus, createWorkflowExecution, createWorkflowVersion, getWorkflow, getWorkflowVersion, listWorkflowVersions, publishWorkflowVersion, type WorkflowDto, type WorkflowVersionDto } from '../../api/workflows';
+import { changeWorkflowStatus, createWorkflowExecution, createWorkflowVersion, getWorkflow, getWorkflowExecutionAuthorization, getWorkflowVersion, listWorkflowVersions, publishWorkflowVersion, type WorkflowDto, type WorkflowVersionDto } from '../../api/workflows';
 import { isAbortError, isApiError } from '../../api/client';
+import { useAuth } from '../../auth/useAuth';
 import { formatTimestamp, labelWorkflowStatus, labelWorkflowVersionStatus, labelWorkflowVisibility } from '../../domain';
 import type { WorkflowStatus } from '../../domain/types';
 import { parseWorkflowRunInputs, planInputDefinitions } from './workflowRunInputs';
@@ -18,11 +19,14 @@ import {
   WORKFLOW_RUN_READY_FLOW_LABEL,
   activateDisabledReason,
   buildWorkflowRunReadySteps,
+  canManuallyRunWorkflow,
   formatWorkflowDetailActionError,
   formatWorkflowRunSubmitError,
   nextWorkflowRunReadyAction,
   publishDisabledReason,
   runDisabledReason,
+  workflowExecutionAuthGuidance,
+  type WorkflowExecutionAuthProbe,
 } from './workflowRunReadyUx';
 
 /** Initial server-side DRAFT is intentionally incomplete and must be edited + validated. */
@@ -41,6 +45,7 @@ export function initialWorkflowPlan(workflow: WorkflowDto) {
 export default function WorkflowDetail() {
   const { workflowId } = useParams();
   const navigate = useNavigate();
+  const { user, status: authStatus } = useAuth();
   const [tab, setTab] = useState('overview');
   const [workflow, setWorkflow] = useState<WorkflowDto | null>(null);
   const [versions, setVersions] = useState<WorkflowVersionDto[]>([]);
@@ -58,6 +63,9 @@ export default function WorkflowDetail() {
   const [error, setError] = useState<{ message: string; requestId?: string } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [authProbe, setAuthProbe] = useState<WorkflowExecutionAuthProbe>({ status: 'idle' });
+  const [authReloadToken, setAuthReloadToken] = useState(0);
+  const authRequestGen = useRef(0);
 
   const load = useCallback(() => {
     if (!workflowId) return () => {};
@@ -82,6 +90,47 @@ export default function WorkflowDetail() {
 
   useEffect(() => load(), [load]);
 
+  const refreshExecutionAuthorization = useCallback(() => {
+    setAuthReloadToken((token) => token + 1);
+  }, []);
+
+  useEffect(() => {
+    if (!workflowId || authStatus !== 'authenticated' || !user?.id) {
+      authRequestGen.current += 1;
+      setAuthProbe({ status: 'idle' });
+      return;
+    }
+    const controller = new AbortController();
+    const gen = ++authRequestGen.current;
+    setAuthProbe({ status: 'loading' });
+    getWorkflowExecutionAuthorization(workflowId, controller.signal)
+      .then((decision) => {
+        if (gen !== authRequestGen.current) return;
+        if (decision.allowed) {
+          setAuthProbe({ status: 'allowed', reason_code: decision.reason_code || 'ALLOWED' });
+        } else {
+          setAuthProbe({
+            status: 'denied',
+            reason_code: decision.reason_code || 'UNKNOWN',
+          });
+        }
+      })
+      .catch((err) => {
+        if (gen !== authRequestGen.current || isAbortError(err)) return;
+        const apiErr = isApiError(err) ? err : null;
+        setAuthProbe({
+          status: 'error',
+          message: apiErr?.message,
+          requestId: apiErr?.requestId ?? undefined,
+        });
+      });
+    return () => {
+      controller.abort();
+      // Invalidate in-flight response for workflow/session changes.
+      authRequestGen.current += 1;
+    };
+  }, [workflowId, authStatus, user?.id, authReloadToken]);
+
   const draft = versions.find(version => version.status === 'DRAFT');
   const current = versions.find(version => version.id === workflow?.current_version_id);
   const canPublish = Boolean(draft && draft.validation_status === 'VALID'
@@ -89,7 +138,8 @@ export default function WorkflowDetail() {
     && draft.validation_report.content_hash === draft.content_hash);
   const hasPublishedCurrent = Boolean(current && current.status === 'PUBLISHED' && current.validation_status === 'VALID');
   const canActivate = Boolean(hasPublishedCurrent && (workflow?.status === 'DRAFT' || workflow?.status === 'INACTIVE'));
-  const canRun = Boolean(workflow?.status === 'ACTIVE' && hasPublishedCurrent);
+  const lifecycleReady = Boolean(workflow?.status === 'ACTIVE' && hasPublishedCurrent);
+  const canRun = canManuallyRunWorkflow({ lifecycleReady, authProbe });
   const draftValidated = Boolean(
     draft
       && draft.validation_status === 'VALID'
@@ -101,8 +151,13 @@ export default function WorkflowDetail() {
     draftValidated,
     hasPublishedValid: hasPublishedCurrent,
     isActive: workflow?.status === 'ACTIVE',
+    authAllowed: canRun,
   });
-  const nextRunReady = nextWorkflowRunReadyAction(runReadySteps);
+  const nextRunReady = nextWorkflowRunReadyAction(runReadySteps, {
+    lifecycleReady,
+    authProbe,
+  });
+  const authGuidance = workflowExecutionAuthGuidance(authProbe);
   const publishBlockedReason = publishDisabledReason({
     busy,
     hasDraft: Boolean(draft),
@@ -121,6 +176,7 @@ export default function WorkflowDetail() {
         canRun,
         workflowStatus: workflow.status,
         hasPublishedValid: hasPublishedCurrent,
+        authProbe,
       })
     : null;
   const inputDefinitions = current ? planInputDefinitions(current.plan_definition) : {};
@@ -235,6 +291,17 @@ export default function WorkflowDetail() {
     setRunInputError(null);
   };
 
+  const openRunDialog = () => {
+    if (!canRun || busy) return;
+    setRunInputs('{}');
+    setRunFormValues({});
+    setRunFormIncluded({});
+    setRunMode(runFormSupported ? 'form' : 'json');
+    setRunInputError(null);
+    setRunKey(crypto.randomUUID());
+    setRunOpen(true);
+  };
+
   const handleRun = async () => {
     if (!workflow || !current || !canRun || !runKey || busy) return;
     const parsed = runMode === 'form'
@@ -329,16 +396,8 @@ export default function WorkflowDetail() {
               </Button>
             )}
             <Button size="sm" icon={<Play size={13} />} disabled={!canRun || busy}
-              title={canRun ? '현재 게시 버전 수동 실행' : 'ACTIVE 워크플로의 검증된 게시 버전만 실행할 수 있습니다.'}
-              onClick={() => {
-                setRunInputs('{}');
-                setRunFormValues({});
-                setRunFormIncluded({});
-                setRunMode(runFormSupported ? 'form' : 'json');
-                setRunInputError(null);
-                setRunKey(crypto.randomUUID());
-                setRunOpen(true);
-              }}>
+              title={canRun ? '현재 게시 버전 수동 실행' : (runBlockedReason ?? 'ACTIVE·검증된 게시 버전·유효 실행 권한이 필요합니다.')}
+              onClick={openRunDialog}>
               수동 실행
             </Button>
           </div>
@@ -406,8 +465,38 @@ export default function WorkflowDetail() {
             )}
           </ul>
         )}
+        {authGuidance && (
+          <div className="mt-2 space-y-2" data-testid="workflow-execution-auth-guidance">
+            <InlineAlert type={authProbe.status === 'loading' ? 'info' : 'warning'} message={authGuidance.message} />
+            {authProbe.status === 'error' && authProbe.requestId && (
+              <p className="font-mono text-xs text-slate-400">Request ID: {authProbe.requestId}</p>
+            )}
+            <div className="flex flex-wrap gap-2">
+              {authGuidance.showRetry && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  data-testid="workflow-execution-auth-retry"
+                  onClick={refreshExecutionAuthorization}
+                >
+                  권한 다시 확인
+                </Button>
+              )}
+              {authGuidance.showAdminLinks && (
+                <>
+                  <Button size="sm" variant="outline" onClick={() => navigate('/admin/roles')}>
+                    역할 기능·Workflow 접근 권한
+                  </Button>
+                  <Button size="sm" variant="outline" onClick={() => navigate('/admin/users')}>
+                    사용자별 도구·Workflow 접근 권한
+                  </Button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
         <p className="mt-1 text-xs text-slate-500">
-          게시·활성화만으로 실행되지 않습니다. 자동 실행·자동 재시도는 하지 않습니다.
+          게시·활성화만으로 실행되지 않습니다. 실행 가능은 완료로 추정하지 않으며, 실제 실행 시 서버가 Tool 권한·정책을 다시 검증합니다. 자동 실행·자동 재시도는 하지 않습니다.
         </p>
       </section>
 
@@ -467,11 +556,11 @@ export default function WorkflowDetail() {
           ? '현재 게시된 검증 버전을 활성화하시겠습니까? 활성화 자체로 실행되지는 않습니다.'
           : '워크플로를 비활성화하시겠습니까? 이후 새 수동·예약 실행이 제한됩니다. 이미 시작한 실행은 이 작업으로 취소되지 않습니다.'}
       />
-      <Dialog open={runOpen} onClose={() => { if (!busy) setRunOpen(false); }}
+      <Dialog open={runOpen && canRun} onClose={() => { if (!busy) setRunOpen(false); }}
         title="워크플로 수동 실행" description={`현재 게시 버전 v${current?.version_no ?? '—'}을 실행합니다.`}
         footer={<>
           <Button variant="outline" disabled={busy} onClick={() => setRunOpen(false)}>취소</Button>
-          <Button loading={busy} onClick={() => { void handleRun(); }}>실행 확정</Button>
+          <Button loading={busy} disabled={!canRun || busy} onClick={() => { void handleRun(); }}>실행 확정</Button>
         </>}>
         <div className="space-y-3">
           <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-md p-2">

@@ -25,25 +25,38 @@ export type WorkflowRunReadyStep = {
 export const WORKFLOW_RUN_READY_FLOW_LABEL =
   '초안 → 검증 → 게시 → 활성화 → 실행 가능';
 
+/** Server execution-authorization probe state (fail-closed until allowed). */
+export type WorkflowExecutionAuthProbe =
+  | { status: 'idle' }
+  | { status: 'loading' }
+  | { status: 'allowed'; reason_code: string }
+  | { status: 'denied'; reason_code: string }
+  | { status: 'error'; message?: string; requestId?: string };
+
 export function buildWorkflowRunReadySteps(input: {
   hasDraft: boolean;
   draftValidated: boolean;
   hasPublishedValid: boolean;
   isActive: boolean;
+  /** When provided, run ready requires server allowed=true (fail-closed otherwise). */
+  authAllowed?: boolean;
 }): WorkflowRunReadyStep[] {
-  const runnable = input.isActive && input.hasPublishedValid;
+  const lifecycleReady = input.isActive && input.hasPublishedValid;
+  const runnable =
+    input.authAllowed === undefined ? lifecycleReady : lifecycleReady && input.authAllowed;
   return [
     { id: 'draft', label: '초안', done: input.hasDraft || input.hasPublishedValid },
     { id: 'validate', label: '검증', done: input.draftValidated || input.hasPublishedValid },
     { id: 'publish', label: '게시', done: input.hasPublishedValid },
-    { id: 'activate', label: '활성화', done: runnable },
-    // Never mark run as done — ACTIVE+published is "실행 가능", not "실행 완료".
+    { id: 'activate', label: '활성화', done: lifecycleReady },
+    // Never mark run as done — ready means "실행 가능", not "실행 완료".
     { id: 'run', label: '실행 가능', done: false, ready: runnable },
   ];
 }
 
 export function nextWorkflowRunReadyAction(
   steps: WorkflowRunReadyStep[],
+  options?: { authProbe?: WorkflowExecutionAuthProbe; lifecycleReady?: boolean },
 ): { stepId: WorkflowRunReadyStepId; message: string } | null {
   const runStep = steps.find((step) => step.id === 'run');
   if (runStep?.ready) {
@@ -55,10 +68,16 @@ export function nextWorkflowRunReadyAction(
   }
   const pending = steps.find((step) => step.id !== 'run' && !step.done);
   if (!pending) {
+    if (options?.lifecycleReady && options.authProbe) {
+      const guidance = workflowExecutionAuthGuidance(options.authProbe);
+      if (guidance) {
+        return { stepId: 'run', message: guidance.message };
+      }
+    }
     return {
       stepId: 'run',
       message:
-        'ACTIVE와 검증된 게시 버전이 필요합니다. 준비가 끝나도 실행 완료를 의미하지 않습니다.',
+        'ACTIVE·검증된 게시 버전·유효 실행 권한이 필요합니다. 준비가 끝나도 실행 완료를 의미하지 않습니다.',
     };
   }
   switch (pending.id) {
@@ -115,11 +134,76 @@ export function activateDisabledReason(input: {
   return '활성화하려면 검증된 게시 버전이 현재 버전으로 있어야 합니다. 자동으로 활성화하지 않습니다.';
 }
 
+export function isWorkflowExecutionAuthAllowed(probe: WorkflowExecutionAuthProbe): boolean {
+  return probe.status === 'allowed';
+}
+
+export function workflowExecutionAuthGuidance(probe: WorkflowExecutionAuthProbe): {
+  message: string;
+  showAdminLinks: boolean;
+  showRetry: boolean;
+} | null {
+  if (probe.status === 'idle') return null;
+  if (probe.status === 'loading') {
+    return {
+      message: '실행 권한을 확인하는 중입니다. 확인될 때까지 수동 실행은 비활성입니다.',
+      showAdminLinks: false,
+      showRetry: false,
+    };
+  }
+  if (probe.status === 'error') {
+    const detail = (probe.message ?? '').trim();
+    return {
+      message: detail
+        ? `${detail} 실행 권한을 확인하지 못했습니다. 성공으로 추정하지 않습니다. 「권한 다시 확인」으로 다시 조회하세요.`
+        : '실행 권한을 확인하지 못했습니다. 성공으로 추정하지 않습니다. 「권한 다시 확인」으로 다시 조회하세요.',
+      showAdminLinks: false,
+      showRetry: true,
+    };
+  }
+  if (probe.status === 'allowed') return null;
+  switch (probe.reason_code) {
+    case 'PERMISSION_MISSING':
+      return {
+        message:
+          '기능 권한 workflow.execute가 없습니다. 관리자가 역할에 기능 권한을 부여해야 합니다. 기능 권한만으로는 실행할 수 없으며 WORKFLOW 접근 권한도 필요합니다.',
+        showAdminLinks: true,
+        showRetry: true,
+      };
+    case 'RESOURCE_GRANT_MISSING':
+      return {
+        message:
+          '이 워크플로에 대한 WORKFLOW 접근 권한(ResourceGrant)이 없습니다. 관리자가 사용자 또는 역할에 exact WORKFLOW grant를 부여해야 합니다. 직접 grant와 역할 상속 grant는 모두 유효합니다.',
+        showAdminLinks: true,
+        showRetry: true,
+      };
+    case 'USER_NOT_ACTIVE':
+      return {
+        message: '현재 사용자 계정이 비활성 상태입니다. 관리자에게 계정 상태를 확인하세요.',
+        showAdminLinks: true,
+        showRetry: true,
+      };
+    case 'USER_NOT_FOUND':
+      return {
+        message: '현재 사용자를 확인할 수 없습니다. 다시 로그인한 뒤 권한을 확인하세요.',
+        showAdminLinks: false,
+        showRetry: true,
+      };
+    default:
+      return {
+        message: `실행 권한이 확인되지 않았습니다(${probe.reason_code}). 관리자에게 역할 기능 권한과 도구·Workflow 접근 권한을 확인하세요.`,
+        showAdminLinks: true,
+        showRetry: true,
+      };
+  }
+}
+
 export function runDisabledReason(input: {
   busy: boolean;
   canRun: boolean;
   workflowStatus: string;
   hasPublishedValid: boolean;
+  authProbe?: WorkflowExecutionAuthProbe;
 }): string | null {
   if (input.canRun && !input.busy) return null;
   if (input.busy) return '다른 작업이 진행 중입니다. 완료될 때까지 기다려 주세요.';
@@ -129,7 +213,28 @@ export function runDisabledReason(input: {
   if (!input.hasPublishedValid) {
     return '검증된 게시 버전이 있어야 실행할 수 있습니다. 게시·검증 상태를 확인하세요.';
   }
-  return 'ACTIVE 워크플로의 검증된 게시 버전만 실행할 수 있습니다.';
+  const probe = input.authProbe;
+  if (probe) {
+    if (probe.status === 'loading' || probe.status === 'idle') {
+      return '실행 권한 확인이 끝나기 전까지 수동 실행을 활성화하지 않습니다.';
+    }
+    if (probe.status === 'error') {
+      return '실행 권한을 확인하지 못해 수동 실행을 비활성으로 유지합니다. 「권한 다시 확인」을 사용하세요.';
+    }
+    if (probe.status === 'denied') {
+      const guidance = workflowExecutionAuthGuidance(probe);
+      return guidance?.message ?? '실행 권한이 없어 수동 실행을 할 수 없습니다.';
+    }
+  }
+  return 'ACTIVE 워크플로의 검증된 게시 버전과 유효한 실행 권한이 필요합니다.';
+}
+
+/** Lifecycle ready AND server allowed=true — never treat as execution completed. */
+export function canManuallyRunWorkflow(input: {
+  lifecycleReady: boolean;
+  authProbe: WorkflowExecutionAuthProbe;
+}): boolean {
+  return input.lifecycleReady && isWorkflowExecutionAuthAllowed(input.authProbe);
 }
 
 function isNetworkUncertainty(err: {
