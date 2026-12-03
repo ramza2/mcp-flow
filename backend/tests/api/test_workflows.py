@@ -423,3 +423,131 @@ async def test_validate_invalid_plan_and_approval_policy(
     ok = await db_client.post(f"{API}/{workflow_id}/versions/{gid}/validate")
     assert ok.status_code == 200
     assert ok.json()["validation_status"] == "VALID"
+
+
+@pytest.mark.asyncio
+async def test_validate_and_publish_block_missing_required_binding(
+    db_client: AsyncClient,
+    db_session_factory,
+) -> None:
+    from app.domain.enums import AuthorableStepType, BindingKind
+    from app.repositories.mcp_server import MCPServerRepository
+    from app.repositories.mcp_tool import MCPToolRepository
+    from app.schemas.execution_plan import (
+        EXECUTION_PLAN_SCHEMA_VERSION,
+        default_plan_limits,
+    )
+
+    async with db_session_factory() as session:
+        server = await MCPServerRepository(session).create(
+            code=f"wf-api-pet-{uuid.uuid4().hex[:8]}",
+            name="Pet API Server",
+            transport_type="STREAMABLE_HTTP",
+            endpoint_url="https://mcp.test/pets",
+            status="ACTIVE",
+        )
+        tools = MCPToolRepository(session)
+        tool = await tools.create_tool(
+            mcp_server_id=server.id,
+            remote_name="get_pet",
+            display_name="get_pet",
+            tags=[],
+            status="ACTIVE",
+        )
+        tv = await tools.create_version(
+            mcp_tool_id=tool.id,
+            version_no=1,
+            content_hash=uuid.uuid4().hex,
+            validation_status="VALID",
+            remote_description="get pet",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "pet_id": {"type": "string"},
+                    "include_history": {"type": "boolean"},
+                },
+                "required": ["pet_id"],
+            },
+        )
+        await session.commit()
+        tool_version_id = tv.id
+
+    workflow = await _create_workflow(db_client)
+    workflow_id = workflow["id"]
+    empty_bindings_plan = {
+        "schema_version": EXECUTION_PLAN_SCHEMA_VERSION,
+        "goal": "missing required binding",
+        "source": {"type": "WORKFLOW", "workflow_id": workflow_id},
+        "inputs": {},
+        "limits": default_plan_limits().model_dump(mode="json"),
+        "steps": [
+            {
+                "id": "get_pet",
+                "name": "Get Pet",
+                "type": AuthorableStepType.TOOL.value,
+                "required": True,
+                "depends_on": [],
+                "when": None,
+                "timeout_seconds": 30,
+                "on_error": "FAIL_EXECUTION",
+                "config": {
+                    "tool_version_id": str(tool_version_id),
+                    "bindings": {},
+                },
+            }
+        ],
+        "completion": {
+            "success_policy": "ALL_REQUIRED",
+            "response_step_ids": ["get_pet"],
+        },
+    }
+
+    created = await db_client.post(
+        f"{API}/{workflow_id}/versions",
+        json={"plan_definition": empty_bindings_plan},
+    )
+    assert created.status_code == 201, created.text
+    version_id = created.json()["id"]
+
+    validated = await db_client.post(
+        f"{API}/{workflow_id}/versions/{version_id}/validate"
+    )
+    assert validated.status_code == 200, validated.text
+    body = validated.json()
+    assert body["validation_status"] == "INVALID"
+    errors = body["validation_report"]["errors"]
+    binding = next(e for e in errors if e["code"] == "PLAN_BINDING_INVALID")
+    assert binding["step_id"] == "get_pet"
+    assert binding["details"]["missing_field"] == "pet_id"
+
+    blocked = await db_client.post(
+        f"{API}/{workflow_id}/versions/{version_id}/publish"
+    )
+    assert blocked.status_code == 409
+
+    # Optional-only omission with required present → VALID
+    complete_plan = {
+        **empty_bindings_plan,
+        "steps": [
+            {
+                **empty_bindings_plan["steps"][0],
+                "config": {
+                    "tool_version_id": str(tool_version_id),
+                    "bindings": {
+                        "pet_id": {
+                            "kind": BindingKind.LITERAL.value,
+                            "value": "pet-1",
+                        }
+                    },
+                },
+            }
+        ],
+    }
+    put = await db_client.put(
+        f"{API}/{workflow_id}/versions/{version_id}/plan",
+        json={"plan_definition": complete_plan},
+    )
+    assert put.status_code == 200, put.text
+    ok = await db_client.post(f"{API}/{workflow_id}/versions/{version_id}/validate")
+    assert ok.status_code == 200
+    assert ok.json()["validation_status"] == "VALID"
