@@ -72,19 +72,16 @@ def _required_binding_errors(
 ) -> list[dict[str, Any]]:
     """Contrast pinned ToolVersion.input_schema.required with TOOL bindings.
 
-    Presence-only: any allowed Binding kind (LITERAL / PLAN_INPUT / STEP_OUTPUT /
-    …) satisfies a required key. Optional properties are never forced.
+    Aligns with mcp/normalize.py + execution/resolved_input_schema.py:
+    missing schema / omitted ``properties`` are allowed; ``properties`` only
+    fails when present and not an object. Presence-only: any allowed Binding
+    kind satisfies a required key. Optional properties are never forced.
     """
 
-    if not isinstance(input_schema, dict):
-        return [
-            _error(
-                code="PLAN_BINDING_INVALID",
-                message="input_schema가 object가 아닙니다.",
-                step_id=step_id,
-            )
-        ]
-    if input_schema.get("type") != "object":
+    # Missing schema is VALID at ToolVersion normalize time — nothing required.
+    if input_schema is None:
+        return []
+    if not isinstance(input_schema, dict) or input_schema.get("type") != "object":
         return [
             _error(
                 code="PLAN_BINDING_INVALID",
@@ -93,11 +90,12 @@ def _required_binding_errors(
             )
         ]
     properties = input_schema.get("properties")
-    if not isinstance(properties, dict):
+    # Omitted properties is allowed (same as resolved_input_schema).
+    if properties is not None and not isinstance(properties, dict):
         return [
             _error(
                 code="PLAN_BINDING_INVALID",
-                message="input_schema.properties가 object가 아닙니다.",
+                message="input_schema.properties must be object.",
                 step_id=step_id,
             )
         ]
@@ -115,7 +113,9 @@ def _required_binding_errors(
 
     errors: list[dict[str, Any]] = []
     for req_key in required:
-        if req_key not in properties:
+        # Only when properties is explicitly declared can we detect a schema
+        # inconsistency (required key absent from properties).
+        if properties is not None and req_key not in properties:
             errors.append(
                 _error(
                     code="PLAN_BINDING_INVALID",

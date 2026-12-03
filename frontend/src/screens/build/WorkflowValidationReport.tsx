@@ -47,16 +47,40 @@ function errorLabel(value: JsonValue): string {
   return '검증 오류가 있습니다. 전체 보고서에서 자세한 내용을 확인하세요.';
 }
 
-/** Extract missing required binding field from server error details/message. */
-export function missingRequiredBindingField(error: JsonValue): string | null {
+export type RequiredBindingIssueReason =
+  | 'required_binding_missing'
+  | 'required_not_in_properties';
+
+/** Classify PLAN_BINDING_INVALID required-field issues from server details/message. */
+export function requiredBindingIssue(error: JsonValue): {
+  reason: RequiredBindingIssueReason;
+  field: string;
+} | null {
   if (!isRecord(error)) return null;
-  const details = error.details;
-  if (isRecord(details) && typeof details.missing_field === 'string' && details.missing_field.trim()) {
-    return details.missing_field;
+  const details = isRecord(error.details) ? error.details : null;
+  const field = details && typeof details.missing_field === 'string' && details.missing_field.trim()
+    ? details.missing_field
+    : null;
+  const reason = details && typeof details.reason === 'string' ? details.reason : null;
+  if (field && reason === 'required_binding_missing') {
+    return { reason, field };
   }
+  if (field && reason === 'required_not_in_properties') {
+    return { reason, field };
+  }
+  // Message fallback only for actual Binding absence — not schema inconsistency.
   const message = typeof error.message === 'string' ? error.message : '';
-  const match = /required field=['"]([^'"]+)['"]/.exec(message);
-  return match?.[1] ?? null;
+  const missingMatch = /required field=['"]([^'"]+)['"] binding이 없습니다/.exec(message);
+  if (missingMatch?.[1]) {
+    return { reason: 'required_binding_missing', field: missingMatch[1] };
+  }
+  return null;
+}
+
+/** @deprecated Prefer requiredBindingIssue — kept for focused missing-binding callers. */
+export function missingRequiredBindingField(error: JsonValue): string | null {
+  const issue = requiredBindingIssue(error);
+  return issue?.reason === 'required_binding_missing' ? issue.field : null;
 }
 
 // Exact codes emitted by workflow_version.py and complex_plan_validator.py.
@@ -155,15 +179,18 @@ export default function WorkflowValidationReport({ report, status, contentHash, 
               const step = matched && !dirty && stepId && steps && steps.filter(item => item.id === stepId).length === 1
                 ? steps.find(item => item.id === stepId) : undefined;
               const guide = GUIDANCE.get(code);
-              const missingField = code === 'PLAN_BINDING_INVALID' ? missingRequiredBindingField(error) : null;
-              const action = missingField
-                ? `누락된 필수 입력 "${missingField}"에 직접 입력, 실행 입력값 또는 이전 단계 결과 연결을 설정한 뒤 초안을 저장하고 다시 검증하세요. 선택 입력은 비워 둘 수 있습니다.`
-                : (guide?.action ?? '원본 오류를 확인하고 필요한 설정을 검토하세요. 해결하기 어렵다면 관리자에게 오류 코드를 전달하세요.');
+              const bindingIssue = code === 'PLAN_BINDING_INVALID' ? requiredBindingIssue(error) : null;
+              const action = bindingIssue?.reason === 'required_binding_missing'
+                ? `누락된 필수 입력 "${bindingIssue.field}"에 직접 입력, 실행 입력값 또는 이전 단계 결과 연결을 설정한 뒤 초안을 저장하고 다시 검증하세요. 선택 입력은 비워 둘 수 있습니다.`
+                : bindingIssue?.reason === 'required_not_in_properties'
+                  ? `고정 도구 버전의 입력 스키마에서 필수 항목 "${bindingIssue.field}"이(가) properties에 없습니다. 관리자에게 Tool 입력 스키마를 확인하도록 요청하세요. Workflow에서 임의로 필드를 추가해 우회하지 마세요.`
+                  : (guide?.action ?? '원본 오류를 확인하고 필요한 설정을 검토하세요. 해결하기 어렵다면 관리자에게 오류 코드를 전달하세요.');
               return <li key={index} className="rounded-md border border-red-100 bg-white p-3 space-y-1 break-words">
                 <h3 className="font-semibold">{guide?.title ?? '서버 검증 오류를 확인하세요.'}</h3>
                 {step && <p>오류 단계: {step.name} ({step.id})</p>}
                 {!step && stepId && <p>보고서의 단계 ID: {stepId} (시각 편집 위치를 확인할 수 없음)</p>}
-                {missingField && <p>누락된 필수 입력: {missingField}</p>}
+                {bindingIssue?.reason === 'required_binding_missing' && <p>누락된 필수 입력: {bindingIssue.field}</p>}
+                {bindingIssue?.reason === 'required_not_in_properties' && <p>스키마 불일치 필수 항목: {bindingIssue.field}</p>}
                 {guide && <p>확인 항목: {guide.field}</p>}
                 {actionable && <p className="text-slate-700">{action}</p>}
                 {actionable && step && onFocusStep && <button type="button" className="rounded border border-indigo-200 px-2 py-1 text-indigo-700"

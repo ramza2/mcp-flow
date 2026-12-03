@@ -5,6 +5,7 @@ import userEvent from '@testing-library/user-event';
 import WorkflowValidationReport, {
   isCurrentWorkflowValidation,
   missingRequiredBindingField,
+  requiredBindingIssue,
   workflowValidationLabel,
 } from '@/screens/build/WorkflowValidationReport';
 
@@ -105,12 +106,12 @@ describe('Workflow validation result — Korean beginner view', () => {
   it('names missing required binding fields and focuses the affected step', async () => {
     const user = userEvent.setup();
     const onFocusStep = vi.fn();
-    expect(missingRequiredBindingField({
+    expect(requiredBindingIssue({
       code: 'PLAN_BINDING_INVALID',
       message: "required field='pet_id' binding이 없습니다.",
       step_id: 'get_pet',
-      details: { missing_field: 'pet_id', step_id: 'get_pet' },
-    })).toBe('pet_id');
+      details: { missing_field: 'pet_id', step_id: 'get_pet', reason: 'required_binding_missing' },
+    })).toEqual({ reason: 'required_binding_missing', field: 'pet_id' });
     expect(missingRequiredBindingField({
       code: 'PLAN_BINDING_INVALID',
       message: "required field='owner_id' binding이 없습니다.",
@@ -137,6 +138,42 @@ describe('Workflow validation result — Korean beginner view', () => {
     expect(screen.getByText('오류 단계: 반려동물 조회 (get_pet)')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '해당 단계로 이동: 반려동물 조회' }));
     expect(onFocusStep).toHaveBeenCalledWith('get_pet');
+  });
+
+  it('does not treat required_not_in_properties as a user binding omission', () => {
+    const onFocusStep = vi.fn();
+    expect(requiredBindingIssue({
+      code: 'PLAN_BINDING_INVALID',
+      message: "required field='pet_id'가 properties에 없습니다.",
+      details: { missing_field: 'pet_id', reason: 'required_not_in_properties' },
+    })).toEqual({ reason: 'required_not_in_properties', field: 'pet_id' });
+    expect(missingRequiredBindingField({
+      code: 'PLAN_BINDING_INVALID',
+      message: "required field='pet_id'가 properties에 없습니다.",
+      details: { missing_field: 'pet_id', reason: 'required_not_in_properties' },
+    })).toBeNull();
+    expect(missingRequiredBindingField({
+      code: 'PLAN_BINDING_INVALID',
+      message: "required field='pet_id'가 properties에 없습니다.",
+    })).toBeNull();
+
+    const report: Record<string, JsonValue> = {
+      valid: false,
+      content_hash: hash,
+      errors: [{
+        code: 'PLAN_BINDING_INVALID',
+        message: "required field='pet_id'가 properties에 없습니다.",
+        step_id: 'get_pet',
+        details: { missing_field: 'pet_id', step_id: 'get_pet', reason: 'required_not_in_properties' },
+      }],
+    };
+    render(<WorkflowValidationReport report={report} status="INVALID" contentHash={hash} dirty={false}
+      steps={[{ id: 'get_pet', name: '반려동물 조회' }]} onFocusStep={onFocusStep} />);
+    expect(screen.getByText('스키마 불일치 필수 항목: pet_id')).toBeInTheDocument();
+    expect(screen.getByText(/관리자에게 Tool 입력 스키마를 확인/)).toBeInTheDocument();
+    expect(screen.queryByText('누락된 필수 입력: pet_id')).not.toBeInTheDocument();
+    expect(screen.queryByText(/누락된 필수 입력 "pet_id"/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '해당 단계로 이동: 반려동물 조회' })).toBeInTheDocument();
   });
 
   it('suppresses remediation links for old, dirty, published or ambiguous reports', () => {

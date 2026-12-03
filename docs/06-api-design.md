@@ -949,8 +949,12 @@ saved; save resets `validation_status=INVALID`, clears `validation_report`, and 
 `POST .../validate` is the authoritative DRAFT validation action (static Plan + pinned
 ToolVersion availability + `ToolVersion.input_schema.required` vs TOOL `config.bindings`
 presence + ApprovalPolicy dependency checks). Missing required Binding keys emit
-`PLAN_BINDING_INVALID` with `step_id` and `details.missing_field`. Optional schema
-properties are not forced. Binding kinds already allowed by Execution Plan v1
+`PLAN_BINDING_INVALID` with `step_id`, `details.missing_field`, and
+`details.reason=required_binding_missing`. Schema inconsistency
+(`required` key absent from declared `properties`) uses
+`reason=required_not_in_properties`. Omitted `properties` / absent `required` remain
+compatible with Tool schema normalize rules (`{"type":"object"}` is VALID). Optional
+schema properties are not forced. Binding kinds already allowed by Execution Plan v1
 (`LITERAL` / `PLAN_INPUT` / `STEP_OUTPUT` / …) remain valid when present. It does not
 create Execution, call MCP/LLM, or resolve Secrets.
 
