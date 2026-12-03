@@ -275,7 +275,7 @@ describe('Workflow real registry — no mock IDs or pretend save', () => {
     await user.click(await screen.findByRole('button', { name: '수동 실행' }));
     expect(createWorkflowExecution).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: '실행 확정' }));
-    await waitFor(() => expect(createWorkflowExecution).toHaveBeenCalledWith(wfId, vId, {}, expect.any(String)));
+    await waitFor(() => expect(createWorkflowExecution).toHaveBeenCalledWith(wfId, vId, {}, expect.any(String), expect.any(AbortSignal)));
     expect(vi.mocked(createWorkflowExecution).mock.calls[0][3]).toMatch(/^[0-9a-f-]{36}$/i);
     await waitFor(() => expect(router.state.location.pathname).toBe(`/executions/${execId}`));
   });
@@ -366,7 +366,7 @@ describe('Workflow real registry — no mock IDs or pretend save', () => {
     await user.click(screen.getByRole('button', { name: '실행 확정' }));
     await waitFor(() => expect(createWorkflowExecution).toHaveBeenCalledWith(wfId, vId, {
       title: '일일 보고', count: 2, dry_run: false, optional_note: '메모',
-    }, expect.any(String)));
+    }, expect.any(String), expect.any(AbortSignal)));
   });
 
   it('preserves values when toggling between the form and advanced JSON mode', async () => {

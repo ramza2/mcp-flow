@@ -546,6 +546,39 @@ describe('WorkflowDetail run-ready banners', () => {
     expect(mocks.createWorkflowExecution).not.toHaveBeenCalled();
   });
 
+  it('propagates abort through execution dispatch and isolates a late result from the next workflow', async () => {
+    seedActivePublished(wfId);
+    let resolveExecution: ((value: { id: string }) => void) | undefined;
+    mocks.createWorkflowExecution.mockImplementationOnce(
+      () => new Promise<{ id: string }>((resolve) => { resolveExecution = resolve; }),
+    );
+    const user = userEvent.setup();
+    const { router } = renderWithRouter(<WorkflowDetail />, {
+      path: '/workflows/:workflowId',
+      route: `/workflows/${wfId}`,
+      routes: [
+        { path: '/workflows/:workflowId', element: <WorkflowDetail /> },
+        { path: '/executions/:executionId', element: <div>execution</div> },
+      ],
+    });
+    await user.click(await screen.findByRole('button', { name: '수동 실행' }));
+    await user.click(screen.getByRole('button', { name: '실행 확정' }));
+    await waitFor(() => expect(mocks.createWorkflowExecution).toHaveBeenCalledTimes(1));
+    const signal = mocks.createWorkflowExecution.mock.calls[0][4] as AbortSignal;
+    expect(signal).toBeInstanceOf(AbortSignal);
+    expect(signal.aborted).toBe(false);
+    seedActivePublished(wfIdB);
+    await router.navigate(`/workflows/${wfIdB}`);
+    await waitFor(() => expect(signal.aborted).toBe(true));
+    await waitFor(() => expect(screen.getByRole('button', { name: '수동 실행' })).not.toBeDisabled());
+    // An already-dispatched POST may have succeeded on the server, even after abort.
+    resolveExecution?.({ id: '44444444-4444-4444-8444-444444444444' });
+    await Promise.resolve();
+    expect(router.state.location.pathname).toBe(`/workflows/${wfIdB}`);
+    expect(screen.queryByRole('button', { name: '실행 확정' })).not.toBeInTheDocument();
+    expect(mocks.createWorkflowExecution).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps manual run disabled when session is unauthenticated', async () => {
     seedActivePublished();
     renderWithRouter(<WorkflowDetail />, {

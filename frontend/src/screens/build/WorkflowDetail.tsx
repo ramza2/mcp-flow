@@ -97,10 +97,14 @@ export default function WorkflowDetail() {
   }, []);
 
   const invalidateInFlightRunPreflight = useCallback(() => {
-    runPreflightAbortRef.current?.abort();
+    const controller = runPreflightAbortRef.current;
     runPreflightAbortRef.current = null;
+    controller?.abort();
     authRequestGen.current += 1;
-    setAuthGeneration(authRequestGen.current);
+    if (mountedRef.current) {
+      setAuthGeneration(authRequestGen.current);
+      if (controller) setBusy(false);
+    }
   }, []);
 
   const load = useCallback(() => {
@@ -138,7 +142,7 @@ export default function WorkflowDetail() {
   useEffect(() => {
     invalidateInFlightRunPreflight();
     resetRunDialogState();
-  }, [workflowId, sessionKey, resetRunDialogState, invalidateInFlightRunPreflight]);
+  }, [workflowId, sessionKey, authStatus, resetRunDialogState, invalidateInFlightRunPreflight]);
 
   const refreshExecutionAuthorization = useCallback(() => {
     // Invalidate current allowed immediately so UI fail-closes before the next fetch settles.
@@ -476,7 +480,7 @@ export default function WorkflowDetail() {
         return;
       }
       if (!isAuthorizationDecisionAllowed(latestAuth)) {
-        const reason = typeof latestAuth.reason_code === 'string' ? latestAuth.reason_code : 'UNKNOWN';
+        const reason = typeof latestAuth?.reason_code === 'string' ? latestAuth.reason_code : 'UNKNOWN';
         setAuthProbe({
           status: 'denied',
           reason_code: reason,
@@ -507,6 +511,7 @@ export default function WorkflowDetail() {
         submitVersionId,
         parsed.value,
         submitKey,
+        preflightController.signal,
       );
       if (!isSubmitScopeCurrent(preflightController)) {
         // POST may already have been accepted; never navigate or mutate UI for a stale screen.
@@ -533,9 +538,7 @@ export default function WorkflowDetail() {
     } finally {
       if (runPreflightAbortRef.current === preflightController) {
         runPreflightAbortRef.current = null;
-      }
-      if (mountedRef.current) {
-        setBusy(false);
+        if (mountedRef.current) setBusy(false);
       }
     }
   };

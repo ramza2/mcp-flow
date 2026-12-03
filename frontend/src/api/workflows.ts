@@ -140,9 +140,10 @@ export function createWorkflowExecution(
   versionId: string,
   inputs: Record<string, JsonValue>,
   idempotencyKey: string,
+  signal?: AbortSignal,
 ) {
   return apiRequest<WorkflowExecutionCreateResult>(`/workflows/${workflowId}/versions/${versionId}/executions`, {
-    method: 'POST', body: { inputs }, headers: { 'Idempotency-Key': idempotencyKey },
+    method: 'POST', body: { inputs }, headers: { 'Idempotency-Key': idempotencyKey }, signal,
   });
 }
 
