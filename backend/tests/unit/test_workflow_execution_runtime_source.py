@@ -505,7 +505,16 @@ async def test_policy_snapshot_corruption_cases(db_session: AsyncSession) -> Non
     assert exc.value.code == "RESOURCE_CONFLICT"
     cases.append("swapped tool_version_id")
 
-    tv_loop = await _seed_tool_version(db_session)
+    # Pin a ToolVersion whose required keys match the LOOP body bindings
+    # (default fixture requires `location`, which this body does not use).
+    tv_loop = await _seed_tool_version(
+        db_session,
+        input_schema={
+            "type": "object",
+            "properties": {"item": {"type": "object"}},
+            "required": ["item"],
+        },
+    )
     tool_loop = await _activate_tool(db_session, tv_loop)
     wf_loop = await _create_workflow(db_session)
     loop_plan = _base_plan(
