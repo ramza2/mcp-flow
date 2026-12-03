@@ -450,6 +450,118 @@ describe('WorkflowDetail run-ready banners', () => {
     expect(mocks.createWorkflowExecution).not.toHaveBeenCalled();
   });
 
+  it('aborts in-flight submit preflight on leave and never POSTs or navigates', async () => {
+    seedActivePublished(wfId);
+    mocks.getWorkflowExecutionAuthorization.mockResolvedValueOnce({
+      allowed: true,
+      reason_code: 'ALLOWED',
+    });
+    let rejectOnAbort: ((err: unknown) => void) | null = null;
+    mocks.getWorkflowExecutionAuthorization.mockImplementationOnce(
+      (_id: string, signal?: AbortSignal) =>
+        new Promise((resolve, reject) => {
+          const fail = () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          };
+          if (signal?.aborted) {
+            fail();
+            return;
+          }
+          rejectOnAbort = reject;
+          signal?.addEventListener('abort', fail, { once: true });
+          // Never resolve unless aborted — leave must cancel before POST.
+          void resolve;
+        }),
+    );
+    const user = userEvent.setup();
+    const { router } = renderWithRouter(<WorkflowDetail />, {
+      path: '/workflows/:workflowId',
+      route: `/workflows/${wfId}`,
+      routes: [
+        { path: '/workflows/:workflowId', element: <WorkflowDetail /> },
+        { path: '/executions/:executionId', element: <div>execution</div> },
+      ],
+    });
+    await user.click(await screen.findByRole('button', { name: '수동 실행' }));
+    await user.click(screen.getByRole('button', { name: '실행 확정' }));
+    await waitFor(() => expect(rejectOnAbort).not.toBeNull());
+    expect(mocks.getWorkflowExecutionAuthorization.mock.calls.at(-1)?.[1]).toBeInstanceOf(
+      AbortSignal,
+    );
+    seedActivePublished(wfIdB);
+    mocks.getWorkflowExecutionAuthorization.mockResolvedValue({
+      allowed: true,
+      reason_code: 'ALLOWED',
+    });
+    await router.navigate(`/workflows/${wfIdB}`);
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: '실행 확정' })).not.toBeInTheDocument(),
+    );
+    expect(mocks.createWorkflowExecution).not.toHaveBeenCalled();
+    expect(screen.queryByText('execution')).not.toBeInTheDocument();
+  });
+
+  it('ignores delayed submit preflight success after session scope invalidation', async () => {
+    seedActivePublished();
+    mocks.getWorkflowExecutionAuthorization.mockResolvedValueOnce({
+      allowed: true,
+      reason_code: 'ALLOWED',
+    });
+    const delayedAuth = {
+      resolve: null as null | ((value: { allowed: boolean; reason_code: string }) => void),
+    };
+    mocks.getWorkflowExecutionAuthorization.mockImplementationOnce(
+      (_id: string, signal?: AbortSignal) =>
+        new Promise<{ allowed: boolean; reason_code: string }>((resolve, reject) => {
+          const fail = () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          };
+          if (signal?.aborted) {
+            fail();
+            return;
+          }
+          signal?.addEventListener('abort', fail, { once: true });
+          delayedAuth.resolve = resolve;
+        }),
+    );
+    const user = userEvent.setup();
+    const { unmount } = renderWithRouter(<WorkflowDetail />, {
+      path: '/workflows/:workflowId',
+      route: `/workflows/${wfId}`,
+      routes: [
+        { path: '/workflows/:workflowId', element: <WorkflowDetail /> },
+        { path: '/executions/:executionId', element: <div>execution</div> },
+      ],
+    });
+    await user.click(await screen.findByRole('button', { name: '수동 실행' }));
+    await user.click(screen.getByRole('button', { name: '실행 확정' }));
+    await waitFor(() => expect(delayedAuth.resolve).not.toBeNull());
+    unmount();
+    delayedAuth.resolve?.({ allowed: true, reason_code: 'ALLOWED' });
+    await Promise.resolve();
+    expect(mocks.createWorkflowExecution).not.toHaveBeenCalled();
+  });
+
+  it('keeps manual run disabled when session is unauthenticated', async () => {
+    seedActivePublished();
+    renderWithRouter(<WorkflowDetail />, {
+      path: '/workflows/:workflowId',
+      route: `/workflows/${wfId}`,
+      authValue: buildAuthContext({
+        status: 'unauthenticated',
+        session: null,
+        user: null,
+        permissions: [],
+      }),
+    });
+    expect(await screen.findByRole('button', { name: '수동 실행' })).toBeDisabled();
+    expect(mocks.createWorkflowExecution).not.toHaveBeenCalled();
+  });
+
   it('drops delayed allowed response after workflow change', async () => {
     seedActivePublished(wfId);
     let resolveFirst: (value: { allowed: boolean; reason_code: string }) => void = () => {};
