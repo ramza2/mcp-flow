@@ -86,7 +86,7 @@ export default function UserDetail() {
           tabs={[
             { id: 'profile', label: '기본 정보' },
             { id: 'roles', label: '역할 관리' },
-            { id: 'grants', label: 'MCP 도구 접근 권한' },
+            { id: 'grants', label: '도구·Workflow 접근 권한' },
           ]}
           activeTab={tab}
           onChange={setTab}

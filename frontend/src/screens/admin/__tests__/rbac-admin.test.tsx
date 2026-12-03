@@ -55,7 +55,7 @@ describe('Admin RBAC screens', () => {
     fireEvent.click(await screen.findByRole('checkbox', { name: /mcp.tool.execute/ }));
     fireEvent.click(screen.getByRole('button', { name: '저장' }));
     await waitFor(() => expect(replaceRolePermissions).toHaveBeenCalledWith('role-1', ['perm-execute'], 4));
-    fireEvent.click(screen.getByRole('button', { name: 'MCP 도구 접근 권한' }));
+    fireEvent.click(screen.getByRole('button', { name: '도구·Workflow 접근 권한' }));
     expect(screen.getByTestId('grant-editor').textContent).toContain('role:role-1');
   });
 
@@ -70,7 +70,7 @@ describe('Admin RBAC screens', () => {
     fireEvent.click(await screen.findByRole('checkbox'));
     fireEvent.click(screen.getByRole('button', { name: '역할 저장' }));
     await waitFor(() => expect(replaceUserRoles).toHaveBeenCalledWith('user-1', ['role-1'], 8));
-    fireEvent.click(screen.getByRole('button', { name: 'MCP 도구 접근 권한' }));
+    fireEvent.click(screen.getByRole('button', { name: '도구·Workflow 접근 권한' }));
     expect(screen.getByTestId('grant-editor').textContent).toContain('user:user-1');
   });
 });

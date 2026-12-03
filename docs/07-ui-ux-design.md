@@ -127,12 +127,18 @@ Permission이 없는 메뉴는 숨기되 직접 URL/API 접근은 Backend가 최
 | `SCR-JOB-002` | Job 상세 | `/admin/jobs/:jobId` |
 | `SCR-SET-001` | System Settings | `/admin/settings` |
 
-역할·사용자 MCP 도구 접근 권한 화면에서는 기존 exact `MCP_TOOL` ResourceGrant를
-개별 추가/해제할 수 있다. 편의 기능으로 기존 ToolPolicy의 `READ_ONLY` +
-`allow_auto_select=true` + 확인·승인 불필요 조건을 모두 만족하는 ACTIVE Tool을
-조회해 명시적으로 선택·확인한 뒤, 동일한 개별 ResourceGrant API로 부여할 수 있다.
-미설정/조회 실패 정책은 추천에서 제외하고, AgentVersion Tool Grant와
+역할·사용자 도구·Workflow 접근 권한 화면에서는 기존 exact `MCP_TOOL` 및
+`WORKFLOW` ResourceGrant를 개별 추가/해제할 수 있다. Workflow 목록은
+`listWorkflows` 전체 페이지를 조회하며 이름·상태·공개 범위·UUID를 표시한다.
+PRIVATE 등 공개 범위도 서버가 반환한 범위만 표시하고, 목록 조회 실패 시
+권한을 우회해 표시하거나 부여하지 않는다. Workflow 실행에는
+`workflow.execute` Permission과 해당 WORKFLOW ResourceGrant가 모두 필요하며,
+직접 grant와 역할 상속 grant는 별개로 안내한다. 편의 기능으로 기존 ToolPolicy의
+`READ_ONLY` + `allow_auto_select=true` + 확인·승인 불필요 조건을 모두 만족하는
+ACTIVE Tool을 조회해 명시적으로 선택·확인한 뒤, 동일한 개별 ResourceGrant API로
+부여할 수 있다. 미설정/조회 실패 정책은 추천에서 제외하고, AgentVersion Tool Grant와
 실행자의 `mcp.tool.execute` Permission·실행 직전 재검증은 별도로 유지한다.
+실행 준비 상태의 유효 권한 연동은 별도 UX 범위로 둔다.
 
 ---
 
@@ -1018,3 +1024,11 @@ Figma 생성 코드를 반영할 때:
 ### UX-05D 검증 오류 해결 안내
 
 WorkflowVersion 서버 보고서의 실제 code 및 step_id를 한글 확인 항목과 해결 안내로 표현한다. 정확한 현재 content_hash, INVALID/valid=false, 미저장 변경 없음, DRAFT 조건일 때만 수정 위치 이동을 제공한다. 단계 ID가 유일하게 식별되는 경우만 시각 편집에서 해당 단계를 선택하고, 구조 오류는 고급 JSON 확인으로 안내한다. 위치 문자열·오류 메시지에서 단계 ID를 추정하지 않는다. `PLAN_BINDING_INVALID`의 `details.missing_field`(또는 동등 메시지)가 있으면 누락된 필수 입력 이름과 해결 방법을 표시하고 해당 단계 설정 영역으로 이동한다. 미검증·실패·통과·불일치·미저장 상태를 구분하고 SKIPPED는 미검사로 표시한다. 기존 원본 코드/전체 JSON, 미확인 오류 및 immutable 버전을 유지하며 이동 자체는 저장·검증·게시·Plan 변경을 발생시키지 않는다.
+
+
+### UX-05F1 관리자 Workflow 접근 권한
+
+관리자 사용자/역할 화면의 도구·Workflow 접근 권한 탭에서 exact `WORKFLOW` ResourceGrant를
+조회·부여·회수한다. `workflow.execute` Permission과 직접 grant·역할 상속 grant 구분을
+안내하고, MCP_TOOL 관리 및 SafeReadOnlyGrantPicker는 유지한다. 실행 준비 상태 연동은
+포함하지 않는다.

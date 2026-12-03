@@ -2161,3 +2161,7 @@ FOR_EACH 신규 부모 및 본문 canonical 구조, 입력 정의 보존·충돌
 ### UX-05E3 필수 Tool Binding 검증 회귀
 
 고정 `ToolVersion.input_schema.required` 대비 TOOL `config.bindings` 누락 → `PLAN_BINDING_INVALID` + INVALID + 게시 차단, 일부 필수만 누락, optional 생략은 VALID, `STEP_OUTPUT`/`PLAN_INPUT` 등 허용 kind 존재 시 VALID, 고정 스키마 기준(UI 스키마 대체 금지), stale VALID 증적 게시 우회 방지, 한글 누락 필드 안내 및 해당 단계 이동을 검증한다.
+
+### UX-05F1 관리자 Workflow 접근 권한 UI 회귀
+
+사용자/역할 ResourceGrantEditor에서 WORKFLOW grant 조회·생성·회수, PRIVATE Workflow 표시, `listWorkflows` 페이지네이션, 중복 부여 방지, 명시적 해제 확인, 403/409 안내, 다른 `resource_type` grant 불변, MCP_TOOL·SafeReadOnlyGrantPicker 회귀를 검증한다. Backend API·권한 정책·DB migration 및 실행 준비 상태 연동은 변경하지 않는다.
