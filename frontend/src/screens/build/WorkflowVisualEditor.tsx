@@ -657,6 +657,7 @@ export default function WorkflowVisualEditor({
     setSelected(focusStep.id)
     setView("list")
     settingsRef.current?.focus()
+    settingsRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" })
   }, [focusStep, steps])
   const [addSection, setAddSection] = useState<"tool" | "condition" | "join" | "approval" | "loop">("tool")
   const [loopInputName, setLoopInputName] = useState("")

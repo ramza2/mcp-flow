@@ -64,6 +64,87 @@ def _sort_errors(errors: list[dict[str, Any]]) -> list[dict[str, Any]]:
     )
 
 
+def _required_binding_errors(
+    *,
+    step_id: str,
+    bindings: dict[str, Any],
+    input_schema: Any,
+) -> list[dict[str, Any]]:
+    """Contrast pinned ToolVersion.input_schema.required with TOOL bindings.
+
+    Aligns with mcp/normalize.py + execution/resolved_input_schema.py:
+    missing schema / omitted ``properties`` are allowed; ``properties`` only
+    fails when present and not an object. Presence-only: any allowed Binding
+    kind satisfies a required key. Optional properties are never forced.
+    """
+
+    # Missing schema is VALID at ToolVersion normalize time — nothing required.
+    if input_schema is None:
+        return []
+    if not isinstance(input_schema, dict) or input_schema.get("type") != "object":
+        return [
+            _error(
+                code="PLAN_BINDING_INVALID",
+                message="input_schema.type은 object여야 합니다.",
+                step_id=step_id,
+            )
+        ]
+    properties = input_schema.get("properties")
+    # Omitted properties is allowed (same as resolved_input_schema).
+    if properties is not None and not isinstance(properties, dict):
+        return [
+            _error(
+                code="PLAN_BINDING_INVALID",
+                message="input_schema.properties must be object.",
+                step_id=step_id,
+            )
+        ]
+    required = input_schema.get("required", [])
+    if not isinstance(required, list) or not all(
+        isinstance(item, str) for item in required
+    ):
+        return [
+            _error(
+                code="PLAN_BINDING_INVALID",
+                message="input_schema.required는 string[]이어야 합니다.",
+                step_id=step_id,
+            )
+        ]
+
+    errors: list[dict[str, Any]] = []
+    for req_key in required:
+        # Only when properties is explicitly declared can we detect a schema
+        # inconsistency (required key absent from properties).
+        if properties is not None and req_key not in properties:
+            errors.append(
+                _error(
+                    code="PLAN_BINDING_INVALID",
+                    message=f"required field={req_key!r}가 properties에 없습니다.",
+                    step_id=step_id,
+                    details={
+                        "step_id": step_id,
+                        "missing_field": req_key,
+                        "reason": "required_not_in_properties",
+                    },
+                )
+            )
+            continue
+        if req_key not in bindings:
+            errors.append(
+                _error(
+                    code="PLAN_BINDING_INVALID",
+                    message=f"required field={req_key!r} binding이 없습니다.",
+                    step_id=step_id,
+                    details={
+                        "step_id": step_id,
+                        "missing_field": req_key,
+                        "reason": "required_binding_missing",
+                    },
+                )
+            )
+    return errors
+
+
 class WorkflowVersionService:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -305,6 +386,15 @@ class WorkflowVersionService:
                     )
                 )
                 tool_check = "INVALID"
+                continue
+            binding_errors = _required_binding_errors(
+                step_id=step.id,
+                bindings=cfg.bindings,
+                input_schema=tv.input_schema,
+            )
+            if binding_errors:
+                errors.extend(binding_errors)
+                tool_check = "ERROR"
                 continue
             tool_refs.append((step.id, cfg.tool_version_id))
 

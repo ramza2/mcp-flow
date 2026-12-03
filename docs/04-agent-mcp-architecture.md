@@ -1349,7 +1349,13 @@ STEP_OUTPUT 값 resolve
 parallel worker orchestration / ready-set scheduling
 Workflow persistence / API / UI
 AgentRequest Plan Generator를 complex plan 생성기로 확장
+pinned ToolVersion.input_schema.required 존재 검사
 ```
+
+WorkflowVersion `POST .../validate` / publish recheck는 static validator와 별도로
+고정 `ToolVersion.input_schema.required`와 TOOL `config.bindings` 키 존재를 대조한다.
+누락 시 `PLAN_BINDING_INVALID`(+ `step_id`, `details.missing_field`). Optional 필드는
+강제하지 않으며, 허용 Binding kind의 구조 검사는 기존 static 규칙을 유지한다.
 
 ---
 

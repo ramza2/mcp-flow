@@ -46,7 +46,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 
 async def _seed_tool_version(
-    session: AsyncSession, *, validation_status: str = "VALID"
+    session: AsyncSession,
+    *,
+    validation_status: str = "VALID",
+    input_schema: dict[str, Any] | None = None,
 ) -> uuid.UUID:
     server = await MCPServerRepository(session).create(
         code=f"wf-srv-{uuid.uuid4().hex[:8]}",
@@ -69,7 +72,8 @@ async def _seed_tool_version(
         content_hash=uuid.uuid4().hex,
         validation_status=validation_status,
         remote_description="wf",
-        input_schema={
+        input_schema=input_schema
+        or {
             "type": "object",
             "properties": {"location": {"type": "string"}},
             "required": ["location"],
@@ -1098,3 +1102,529 @@ async def test_publish_tool_ref_corruption_invalidates_draft(
     ) == []
     wf_after = await WorkflowService(db_session).get(workflow.id)
     assert wf_after.current_version_id == wf_before.current_version_id
+
+
+# ---------------------------------------------------------------------------
+# UX-05E3-FIX: required Tool binding vs pinned ToolVersion.input_schema
+# ---------------------------------------------------------------------------
+
+
+_PET_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "pet_id": {"type": "string"},
+        "include_history": {"type": "boolean"},
+    },
+    "required": ["pet_id"],
+}
+
+_MULTI_REQUIRED_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "pet_id": {"type": "string"},
+        "owner_id": {"type": "string"},
+        "note": {"type": "string"},
+    },
+    "required": ["pet_id", "owner_id"],
+}
+
+
+@pytest.mark.asyncio
+async def test_validate_missing_required_binding_invalid(
+    db_session: AsyncSession,
+) -> None:
+    workflow = await _create_workflow(db_session)
+    versions = WorkflowVersionService(db_session)
+    tv = await _seed_tool_version(db_session, input_schema=_PET_SCHEMA)
+    version = await _create_draft_version(
+        db_session,
+        workflow.id,
+        plan=_base_plan(
+            workflow_id=workflow.id,
+            steps=[
+                _tool(
+                    "get_pet",
+                    tool_version_id=tv,
+                    bindings={},
+                )
+            ],
+        ),
+    )
+    result = await versions.validate(workflow.id, version.id)
+    assert result.validation_status == WorkflowVersionValidationStatus.INVALID
+    errors = (result.validation_report or {}).get("errors", [])
+    binding_errors = [e for e in errors if e["code"] == "PLAN_BINDING_INVALID"]
+    assert len(binding_errors) == 1
+    assert binding_errors[0]["step_id"] == "get_pet"
+    assert "pet_id" in binding_errors[0]["message"]
+    assert binding_errors[0]["details"]["missing_field"] == "pet_id"
+    assert binding_errors[0]["details"]["reason"] == "required_binding_missing"
+    assert (
+        await WorkflowVersionToolRefRepository(db_session).list_for_version(version.id)
+    ) == []
+
+    with pytest.raises(AppError) as exc:
+        await versions.publish(workflow.id, version.id)
+    assert exc.value.code == "RESOURCE_CONFLICT"
+    after = await versions.get_version(workflow.id, version.id)
+    assert after.status == WorkflowVersionStatus.DRAFT
+    assert after.validation_status == WorkflowVersionValidationStatus.INVALID
+
+
+@pytest.mark.asyncio
+async def test_validate_partial_required_bindings_invalid(
+    db_session: AsyncSession,
+) -> None:
+    workflow = await _create_workflow(db_session)
+    versions = WorkflowVersionService(db_session)
+    tv = await _seed_tool_version(db_session, input_schema=_MULTI_REQUIRED_SCHEMA)
+    version = await _create_draft_version(
+        db_session,
+        workflow.id,
+        plan=_base_plan(
+            workflow_id=workflow.id,
+            steps=[
+                _tool(
+                    "step_a",
+                    tool_version_id=tv,
+                    bindings={
+                        "pet_id": {
+                            "kind": BindingKind.LITERAL.value,
+                            "value": "p-1",
+                        },
+                        # owner_id intentionally omitted; note is optional
+                    },
+                )
+            ],
+        ),
+    )
+    result = await versions.validate(workflow.id, version.id)
+    assert result.validation_status == WorkflowVersionValidationStatus.INVALID
+    missing = [
+        e["details"]["missing_field"]
+        for e in (result.validation_report or {}).get("errors", [])
+        if e.get("code") == "PLAN_BINDING_INVALID"
+        and isinstance(e.get("details"), dict)
+        and e["details"].get("missing_field")
+    ]
+    assert missing == ["owner_id"]
+
+
+@pytest.mark.asyncio
+async def test_validate_optional_binding_omitted_valid(
+    db_session: AsyncSession,
+) -> None:
+    workflow = await _create_workflow(db_session)
+    versions = WorkflowVersionService(db_session)
+    tv = await _seed_tool_version(db_session, input_schema=_PET_SCHEMA)
+    version = await _create_draft_version(
+        db_session,
+        workflow.id,
+        plan=_base_plan(
+            workflow_id=workflow.id,
+            steps=[
+                _tool(
+                    "step_a",
+                    tool_version_id=tv,
+                    bindings={
+                        "pet_id": {
+                            "kind": BindingKind.LITERAL.value,
+                            "value": "p-42",
+                        }
+                    },
+                )
+            ],
+        ),
+    )
+    ok = await versions.validate(workflow.id, version.id)
+    assert ok.validation_status == WorkflowVersionValidationStatus.VALID
+    assert ok.validation_report is not None
+    assert ok.validation_report["valid"] is True
+
+
+@pytest.mark.asyncio
+async def test_validate_required_plan_input_binding_valid(
+    db_session: AsyncSession,
+) -> None:
+    workflow = await _create_workflow(db_session)
+    versions = WorkflowVersionService(db_session)
+    tv = await _seed_tool_version(db_session, input_schema=_PET_SCHEMA)
+    plan = _base_plan(
+        workflow_id=workflow.id,
+        steps=[
+            _tool(
+                "get_pet",
+                tool_version_id=tv,
+                bindings={
+                    "pet_id": {
+                        "kind": BindingKind.PLAN_INPUT.value,
+                        "path": "/pet_id",
+                    }
+                },
+            )
+        ],
+    )
+    plan["inputs"] = {
+        "pet_id": {"type": "string", "required": True, "secret": False},
+    }
+    version = await _create_draft_version(db_session, workflow.id, plan=plan)
+    ok = await versions.validate(workflow.id, version.id)
+    assert ok.validation_status == WorkflowVersionValidationStatus.VALID, (
+        ok.validation_report
+    )
+
+
+@pytest.mark.asyncio
+async def test_validate_required_step_output_binding_valid(
+    db_session: AsyncSession,
+) -> None:
+    workflow = await _create_workflow(db_session)
+    versions = WorkflowVersionService(db_session)
+    list_tv = await _seed_tool_version(
+        db_session,
+        input_schema={
+            "type": "object",
+            "properties": {},
+            "required": [],
+        },
+    )
+    detail_tv = await _seed_tool_version(db_session, input_schema=_PET_SCHEMA)
+    version = await _create_draft_version(
+        db_session,
+        workflow.id,
+        plan=_base_plan(
+            workflow_id=workflow.id,
+            steps=[
+                _tool("list_pets", tool_version_id=list_tv, bindings={}),
+                _tool(
+                    "get_pet",
+                    tool_version_id=detail_tv,
+                    depends_on=["list_pets"],
+                    bindings={
+                        "pet_id": {
+                            "kind": BindingKind.STEP_OUTPUT.value,
+                            "step_id": "list_pets",
+                            "path": "/items/0/id",
+                        }
+                    },
+                ),
+            ],
+        ),
+    )
+    ok = await versions.validate(workflow.id, version.id)
+    assert ok.validation_status == WorkflowVersionValidationStatus.VALID, (
+        ok.validation_report
+    )
+
+
+@pytest.mark.asyncio
+async def test_validate_uses_pinned_tool_version_schema_not_ui(
+    db_session: AsyncSession,
+) -> None:
+    """Pinned ToolVersion.required is authoritative despite bindings for a different shape."""
+
+    workflow = await _create_workflow(db_session)
+    versions = WorkflowVersionService(db_session)
+    tv = await _seed_tool_version(
+        db_session,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "pet_id": {"type": "string"},
+                "location": {"type": "string"},
+            },
+            "required": ["pet_id"],
+        },
+    )
+    # UI-style default "location" binding alone must not satisfy pet_id required.
+    version = await _create_draft_version(
+        db_session,
+        workflow.id,
+        plan=_base_plan(
+            workflow_id=workflow.id,
+            steps=[
+                _tool(
+                    "step_a",
+                    tool_version_id=tv,
+                    bindings={
+                        "location": {
+                            "kind": BindingKind.LITERAL.value,
+                            "value": "Seoul",
+                        }
+                    },
+                )
+            ],
+        ),
+    )
+    result = await versions.validate(workflow.id, version.id)
+    assert result.validation_status == WorkflowVersionValidationStatus.INVALID
+    missing = [
+        e["details"]["missing_field"]
+        for e in (result.validation_report or {}).get("errors", [])
+        if e.get("code") == "PLAN_BINDING_INVALID"
+        and isinstance(e.get("details"), dict)
+    ]
+    assert missing == ["pet_id"]
+
+
+@pytest.mark.asyncio
+async def test_publish_blocked_by_stale_valid_when_required_binding_missing(
+    db_session: AsyncSession,
+) -> None:
+    """Stale VALID evidence must not bypass publish when required bindings are absent."""
+
+    workflow = await _create_workflow(db_session)
+    versions = WorkflowVersionService(db_session)
+    tv = await _seed_tool_version(db_session, input_schema=_PET_SCHEMA)
+    # Start with a complete plan so validate can mark VALID, then corrupt plan
+    # fields in-place without going through put_plan (which clears evidence).
+    version = await _create_draft_version(
+        db_session,
+        workflow.id,
+        plan=_base_plan(
+            workflow_id=workflow.id,
+            steps=[
+                _tool(
+                    "get_pet",
+                    tool_version_id=tv,
+                    bindings={
+                        "pet_id": {
+                            "kind": BindingKind.LITERAL.value,
+                            "value": "ok",
+                        }
+                    },
+                )
+            ],
+        ),
+    )
+    ok = await versions.validate(workflow.id, version.id)
+    assert ok.validation_status == WorkflowVersionValidationStatus.VALID
+
+    row = await WorkflowVersionRepository(db_session).get(version.id)
+    assert row is not None
+    # Forge stale VALID evidence: plan missing required binding, but
+    # validation_status/report still claim VALID with matching content_hash.
+    mutated = _base_plan(
+        workflow_id=workflow.id,
+        steps=[_tool("get_pet", tool_version_id=tv, bindings={})],
+    )
+    new_hash = workflow_version_content_hash(
+        plan_schema_version=row.plan_schema_version,
+        plan_definition=mutated,
+        input_schema=row.input_schema,
+        output_schema=row.output_schema,
+        policy_defaults=row.policy_defaults,
+    )
+    row.plan_definition = mutated
+    row.content_hash = new_hash
+    row.validation_status = WorkflowVersionValidationStatus.VALID.value
+    row.validation_report = {
+        "schema_version": "1.0",
+        "valid": True,
+        "content_hash": new_hash,
+        "errors": [],
+        "checks": {
+            "plan_schema": "OK",
+            "static_plan": "OK",
+            "tool_versions": "OK",
+            "approval_policies": "OK",
+        },
+    }
+    await db_session.flush()
+
+    with pytest.raises(AppError) as exc:
+        await versions.publish(workflow.id, version.id)
+    assert exc.value.code == "RESOURCE_CONFLICT"
+
+    after = await versions.get_version(workflow.id, version.id)
+    assert after.status == WorkflowVersionStatus.DRAFT
+    assert after.validation_status == WorkflowVersionValidationStatus.INVALID
+    codes = [
+        e["code"] for e in (after.validation_report or {}).get("errors", [])
+    ]
+    assert "PLAN_BINDING_INVALID" in codes
+
+
+@pytest.mark.asyncio
+async def test_validate_omitted_properties_without_required_valid(
+    db_session: AsyncSession,
+) -> None:
+    """{"type":"object"} with no properties/required stays VALID (normalize-compatible)."""
+
+    workflow = await _create_workflow(db_session)
+    versions = WorkflowVersionService(db_session)
+    tv = await _seed_tool_version(db_session, input_schema={"type": "object"})
+    version = await _create_draft_version(
+        db_session,
+        workflow.id,
+        plan=_base_plan(
+            workflow_id=workflow.id,
+            steps=[_tool("step_a", tool_version_id=tv, bindings={})],
+        ),
+    )
+    ok = await versions.validate(workflow.id, version.id)
+    assert ok.validation_status == WorkflowVersionValidationStatus.VALID, (
+        ok.validation_report
+    )
+
+
+@pytest.mark.asyncio
+async def test_validate_empty_properties_and_required_valid(
+    db_session: AsyncSession,
+) -> None:
+    workflow = await _create_workflow(db_session)
+    versions = WorkflowVersionService(db_session)
+    tv = await _seed_tool_version(
+        db_session,
+        input_schema={"type": "object", "properties": {}, "required": []},
+    )
+    version = await _create_draft_version(
+        db_session,
+        workflow.id,
+        plan=_base_plan(
+            workflow_id=workflow.id,
+            steps=[_tool("step_a", tool_version_id=tv, bindings={})],
+        ),
+    )
+    ok = await versions.validate(workflow.id, version.id)
+    assert ok.validation_status == WorkflowVersionValidationStatus.VALID
+
+
+@pytest.mark.asyncio
+async def test_validate_required_with_omitted_properties_still_checks_bindings(
+    db_session: AsyncSession,
+) -> None:
+    """Omitted properties is allowed, but declared required keys still need bindings."""
+
+    workflow = await _create_workflow(db_session)
+    versions = WorkflowVersionService(db_session)
+    tv = await _seed_tool_version(
+        db_session,
+        input_schema={"type": "object", "required": ["pet_id"]},
+    )
+    version = await _create_draft_version(
+        db_session,
+        workflow.id,
+        plan=_base_plan(
+            workflow_id=workflow.id,
+            steps=[_tool("get_pet", tool_version_id=tv, bindings={})],
+        ),
+    )
+    result = await versions.validate(workflow.id, version.id)
+    assert result.validation_status == WorkflowVersionValidationStatus.INVALID
+    err = next(
+        e
+        for e in (result.validation_report or {}).get("errors", [])
+        if e.get("code") == "PLAN_BINDING_INVALID"
+    )
+    assert err["details"]["reason"] == "required_binding_missing"
+    assert err["details"]["missing_field"] == "pet_id"
+
+
+@pytest.mark.asyncio
+async def test_validate_required_not_in_properties_reason(
+    db_session: AsyncSession,
+) -> None:
+    workflow = await _create_workflow(db_session)
+    versions = WorkflowVersionService(db_session)
+    tv = await _seed_tool_version(
+        db_session,
+        input_schema={
+            "type": "object",
+            "properties": {},
+            "required": ["pet_id"],
+        },
+    )
+    version = await _create_draft_version(
+        db_session,
+        workflow.id,
+        plan=_base_plan(
+            workflow_id=workflow.id,
+            steps=[_tool("get_pet", tool_version_id=tv, bindings={})],
+        ),
+    )
+    result = await versions.validate(workflow.id, version.id)
+    assert result.validation_status == WorkflowVersionValidationStatus.INVALID
+    errors = [
+        e
+        for e in (result.validation_report or {}).get("errors", [])
+        if e.get("code") == "PLAN_BINDING_INVALID"
+    ]
+    assert len(errors) == 1
+    assert errors[0]["details"]["reason"] == "required_not_in_properties"
+    assert errors[0]["details"]["missing_field"] == "pet_id"
+
+
+@pytest.mark.asyncio
+async def test_validate_pinned_tool_version_not_sibling_schema(
+    db_session: AsyncSession,
+) -> None:
+    """Same logical Tool, two ToolVersions — Plan pins v1; v2 schema must not apply."""
+
+    workflow = await _create_workflow(db_session)
+    versions = WorkflowVersionService(db_session)
+
+    server = await MCPServerRepository(db_session).create(
+        code=f"wf-srv-{uuid.uuid4().hex[:8]}",
+        name="Multi-version Tool Server",
+        transport_type="STREAMABLE_HTTP",
+        endpoint_url="https://mcp.test/mcp",
+        status="ACTIVE",
+    )
+    tools = MCPToolRepository(db_session)
+    tool = await tools.create_tool(
+        mcp_server_id=server.id,
+        remote_name=f"pets_{uuid.uuid4().hex[:6]}",
+        display_name="pets",
+        tags=[],
+        status="ACTIVE",
+    )
+    v1 = await tools.create_version(
+        mcp_tool_id=tool.id,
+        version_no=1,
+        content_hash=uuid.uuid4().hex,
+        validation_status="VALID",
+        remote_description="v1 open schema",
+        input_schema={"type": "object"},
+    )
+    v2 = await tools.create_version(
+        mcp_tool_id=tool.id,
+        version_no=2,
+        content_hash=uuid.uuid4().hex,
+        validation_status="VALID",
+        remote_description="v2 requires pet_id",
+        input_schema=_PET_SCHEMA,
+    )
+    await db_session.flush()
+
+    # Pin v1 (no required) with empty bindings → VALID even though v2 requires pet_id.
+    draft_v1 = await _create_draft_version(
+        db_session,
+        workflow.id,
+        plan=_base_plan(
+            workflow_id=workflow.id,
+            steps=[_tool("get_pet", tool_version_id=v1.id, bindings={})],
+        ),
+    )
+    ok = await versions.validate(workflow.id, draft_v1.id)
+    assert ok.validation_status == WorkflowVersionValidationStatus.VALID
+
+    # Pin v2 with empty bindings → INVALID for pet_id.
+    draft_v2 = await _create_draft_version(
+        db_session,
+        workflow.id,
+        plan=_base_plan(
+            workflow_id=workflow.id,
+            steps=[_tool("get_pet", tool_version_id=v2.id, bindings={})],
+        ),
+        change_summary="pin v2",
+    )
+    bad = await versions.validate(workflow.id, draft_v2.id)
+    assert bad.validation_status == WorkflowVersionValidationStatus.INVALID
+    err = next(
+        e
+        for e in (bad.validation_report or {}).get("errors", [])
+        if e.get("code") == "PLAN_BINDING_INVALID"
+    )
+    assert err["details"]["missing_field"] == "pet_id"
+    assert err["details"]["reason"] == "required_binding_missing"

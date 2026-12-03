@@ -1041,9 +1041,10 @@ Workflow persistence·runtime orchestration과 분리된 foundation이다. 본 �
 `content_hash` is SHA-256 over executable content only:
 `plan_schema_version`, `plan_definition`, `input_schema`, `output_schema`, `policy_defaults`.
 
-Publish rechecks stale ToolVersion / ApprovalPolicy dependencies and requires
-`validation_report.content_hash == content_hash`. Actual Workflow Execution creation
-is a later slice.
+Publish rechecks stale ToolVersion / ApprovalPolicy dependencies and required TOOL
+Binding presence against the pinned `ToolVersion.input_schema.required`, and requires
+`validation_report.content_hash == content_hash`. Stale VALID reports cannot publish
+when the fresh recheck fails. Actual Workflow Execution creation is a later slice.
 
 ### 11.3 `workflow_version_tool_refs`
 

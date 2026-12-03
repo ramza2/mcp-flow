@@ -47,6 +47,42 @@ function errorLabel(value: JsonValue): string {
   return '검증 오류가 있습니다. 전체 보고서에서 자세한 내용을 확인하세요.';
 }
 
+export type RequiredBindingIssueReason =
+  | 'required_binding_missing'
+  | 'required_not_in_properties';
+
+/** Classify PLAN_BINDING_INVALID required-field issues from server details/message. */
+export function requiredBindingIssue(error: JsonValue): {
+  reason: RequiredBindingIssueReason;
+  field: string;
+} | null {
+  if (!isRecord(error)) return null;
+  const details = isRecord(error.details) ? error.details : null;
+  const field = details && typeof details.missing_field === 'string' && details.missing_field.trim()
+    ? details.missing_field
+    : null;
+  const reason = details && typeof details.reason === 'string' ? details.reason : null;
+  if (field && reason === 'required_binding_missing') {
+    return { reason, field };
+  }
+  if (field && reason === 'required_not_in_properties') {
+    return { reason, field };
+  }
+  // Message fallback only for actual Binding absence — not schema inconsistency.
+  const message = typeof error.message === 'string' ? error.message : '';
+  const missingMatch = /required field=['"]([^'"]+)['"] binding이 없습니다/.exec(message);
+  if (missingMatch?.[1]) {
+    return { reason: 'required_binding_missing', field: missingMatch[1] };
+  }
+  return null;
+}
+
+/** @deprecated Prefer requiredBindingIssue — kept for focused missing-binding callers. */
+export function missingRequiredBindingField(error: JsonValue): string | null {
+  const issue = requiredBindingIssue(error);
+  return issue?.reason === 'required_binding_missing' ? issue.field : null;
+}
+
 // Exact codes emitted by workflow_version.py and complex_plan_validator.py.
 const GUIDANCE = new Map<string, { title: string; action: string; field: string; json?: boolean }>([
   ['PLAN_SCHEMA_INVALID', { title: '실행 계획 구성을 확인하세요.', action: '실행 단계가 하나 이상 있는지, 단계 설정·완료 응답·실행 한도가 올바른지 원본 오류와 함께 확인하세요.', field: '실행 계획 구성', json: true }],
@@ -56,7 +92,7 @@ const GUIDANCE = new Map<string, { title: string; action: string; field: string;
   ['PLAN_DEPENDENCY_MISSING', { title: '선행 단계 연결을 확인하세요.', action: '존재하지 않는 단계, 자기 자신 또는 중복된 선행 연결이 있는지 확인하세요. 화면에서 수정할 수 없는 연결은 고급 JSON에서 검토하세요.', field: '선행 단계 선택' }],
   ['PLAN_CYCLE_DETECTED', { title: '단계 연결이 순환합니다.', action: '그래프 또는 고급 JSON에서 서로를 기다리는 단계 연결을 확인하세요. 참조 관계를 유지하면서 순환을 제거해야 합니다.', field: '단계 연결', json: true }],
   ['PLAN_LIMIT_EXCEEDED', { title: '실행 한도를 초과했거나 한도가 올바르지 않습니다.', action: '단계 수, 실행 시간, 병렬·반복 한도 및 반복 본문의 전체 실행 수를 원본 오류와 대조하세요. 무조건 한도를 늘리지 마세요.', field: '실행 한도', json: true }],
-  ['PLAN_BINDING_INVALID', { title: '입력값 또는 이전 단계 결과 참조를 확인하세요.', action: '참조 종류, 실행 입력 이름, 선행 단계 연결, 데이터 경로 및 반복 범위를 확인하세요. 비밀값은 직접 입력하지 마세요.', field: '입력 바인딩 및 참조' }],
+  ['PLAN_BINDING_INVALID', { title: '입력값 또는 이전 단계 결과 참조를 확인하세요.', action: '필수 입력 이름이 비어 있지 않은지, 참조 종류·실행 입력 이름·선행 단계 연결·데이터 경로·반복 범위가 올바른지 확인하세요. 선택 입력은 비워 둘 수 있습니다. 비밀값은 직접 입력하지 마세요.', field: '입력 바인딩 및 참조' }],
   ['PLAN_CONDITION_INVALID', { title: '조건식 또는 실행 분기를 확인하세요.', action: '판단 대상, 비교값 타입, 데이터 경로와 조건 단계 연결을 확인하세요. 복합 조건과 반복 조건은 고급 JSON에서 확인하세요.', field: '조건식 및 실행 조건' }],
   ['WORKFLOW_TOOL_CONFIG_INVALID', { title: '도구 단계 설정이 올바르지 않습니다.', action: '고정 도구 버전과 입력 바인딩 설정을 확인하세요. 시각 화면에서 수정할 수 없는 항목은 고급 JSON에서 검토하세요.', field: '도구 버전 및 입력 바인딩' }],
   ['WORKFLOW_TOOL_VERSION_NOT_FOUND', { title: '지정된 도구 버전을 찾을 수 없습니다.', action: 'MCP 도구 관리에서 해당 버전을 확인하세요. 대체가 필요하면 적합한 활성 도구 및 버전을 명시적으로 선택하고 기존 연결과 입력을 다시 확인하세요.', field: '고정 도구 버전' }],
@@ -143,12 +179,20 @@ export default function WorkflowValidationReport({ report, status, contentHash, 
               const step = matched && !dirty && stepId && steps && steps.filter(item => item.id === stepId).length === 1
                 ? steps.find(item => item.id === stepId) : undefined;
               const guide = GUIDANCE.get(code);
+              const bindingIssue = code === 'PLAN_BINDING_INVALID' ? requiredBindingIssue(error) : null;
+              const action = bindingIssue?.reason === 'required_binding_missing'
+                ? `누락된 필수 입력 "${bindingIssue.field}"에 직접 입력, 실행 입력값 또는 이전 단계 결과 연결을 설정한 뒤 초안을 저장하고 다시 검증하세요. 선택 입력은 비워 둘 수 있습니다.`
+                : bindingIssue?.reason === 'required_not_in_properties'
+                  ? `고정 도구 버전의 입력 스키마에서 필수 항목 "${bindingIssue.field}"이(가) properties에 없습니다. 관리자에게 Tool 입력 스키마를 확인하도록 요청하세요. Workflow에서 임의로 필드를 추가해 우회하지 마세요.`
+                  : (guide?.action ?? '원본 오류를 확인하고 필요한 설정을 검토하세요. 해결하기 어렵다면 관리자에게 오류 코드를 전달하세요.');
               return <li key={index} className="rounded-md border border-red-100 bg-white p-3 space-y-1 break-words">
                 <h3 className="font-semibold">{guide?.title ?? '서버 검증 오류를 확인하세요.'}</h3>
                 {step && <p>오류 단계: {step.name} ({step.id})</p>}
                 {!step && stepId && <p>보고서의 단계 ID: {stepId} (시각 편집 위치를 확인할 수 없음)</p>}
+                {bindingIssue?.reason === 'required_binding_missing' && <p>누락된 필수 입력: {bindingIssue.field}</p>}
+                {bindingIssue?.reason === 'required_not_in_properties' && <p>스키마 불일치 필수 항목: {bindingIssue.field}</p>}
                 {guide && <p>확인 항목: {guide.field}</p>}
-                {actionable && <p className="text-slate-700">{guide?.action ?? '원본 오류를 확인하고 필요한 설정을 검토하세요. 해결하기 어렵다면 관리자에게 오류 코드를 전달하세요.'}</p>}
+                {actionable && <p className="text-slate-700">{action}</p>}
                 {actionable && step && onFocusStep && <button type="button" className="rounded border border-indigo-200 px-2 py-1 text-indigo-700"
                   onClick={() => onFocusStep(step.id)}>해당 단계로 이동: {step.name}</button>}
                 {actionable && onOpenJson && (guide?.json || (stepId !== null && !step)) &&
