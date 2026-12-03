@@ -9,6 +9,8 @@ import {
   buildWorkflowRunReadySteps,
   canManuallyRunWorkflow,
   formatWorkflowRunSubmitError,
+  isAuthorizationDecisionAllowed,
+  isAuthProbeBoundToScope,
   nextWorkflowRunReadyAction,
   publishDisabledReason,
   runDisabledReason,
@@ -16,6 +18,8 @@ import {
   WORKFLOW_RUN_READY_FLOW_LABEL,
 } from '@/screens/build/workflowRunReadyUx';
 import { renderWithRouter } from '../test-utils';
+import { buildAuthContext } from '../fixtures/auth-context';
+import { mockAuthSession, mockEffectivePermissions } from '../fixtures/auth-api';
 
 const mocks = vi.hoisted(() => ({
   getWorkflow: vi.fn(),
@@ -40,7 +44,9 @@ vi.mock('@/api/workflows', () => ({
 }));
 
 const wfId = '11111111-1111-4111-8111-111111111111';
+const wfIdB = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const vId = '22222222-2222-4222-8222-222222222222';
+const sessionKey = `${mockAuthSession.user.id}:${mockAuthSession.session_id}`;
 
 const workflow = {
   id: wfId,
@@ -90,11 +96,13 @@ const activeWorkflow = {
   current_version_id: vId,
 };
 
-function seedActivePublished() {
-  mocks.getWorkflow.mockResolvedValue(activeWorkflow);
-  mocks.getWorkflowVersion.mockResolvedValue(published);
+function seedActivePublished(id = wfId) {
+  const wf = { ...activeWorkflow, id };
+  const ver = { ...published, workflow_id: id };
+  mocks.getWorkflow.mockResolvedValue(wf);
+  mocks.getWorkflowVersion.mockResolvedValue(ver);
   mocks.listWorkflowVersions.mockResolvedValue({
-    items: [published],
+    items: [ver],
     page: 1,
     page_size: 100,
     total: 1,
@@ -123,6 +131,8 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe('workflowRunReadyUx helpers', () => {
+  const scope = { workflowId: wfId, sessionKey, generation: 3 };
+
   it('guides draft → validate → publish → activate → run without inventing Domain values', () => {
     expect(WORKFLOW_RUN_READY_FLOW_LABEL).toMatch(/초안 → 검증 → 게시 → 활성화 → 실행 가능/);
     const early = buildWorkflowRunReadySteps({
@@ -167,35 +177,81 @@ describe('workflowRunReadyUx helpers', () => {
     expect(next?.message).not.toMatch(/실행 완료|실행이 끝났/);
   });
 
-  it('fail-closes run ready while auth is loading or denied', () => {
+  it('fail-closes when authAllowed is missing or not strictly true', () => {
+    const withoutAuth = buildWorkflowRunReadySteps({
+      hasDraft: false,
+      draftValidated: false,
+      hasPublishedValid: true,
+      isActive: true,
+    });
+    expect(withoutAuth.find((step) => step.id === 'run')?.ready).toBe(false);
+    expect(
+      buildWorkflowRunReadySteps({
+        hasDraft: false,
+        draftValidated: false,
+        hasPublishedValid: true,
+        isActive: true,
+        authAllowed: false,
+      }).find((step) => step.id === 'run')?.ready,
+    ).toBe(false);
+    expect(isAuthorizationDecisionAllowed({ allowed: true, reason_code: 'ALLOWED' })).toBe(true);
+    expect(isAuthorizationDecisionAllowed({ allowed: false, reason_code: 'ALLOWED' })).toBe(false);
+    expect(isAuthorizationDecisionAllowed({ allowed: 'true' as unknown as boolean })).toBe(false);
+    expect(isAuthorizationDecisionAllowed({ allowed: 1 as unknown as boolean })).toBe(false);
+    expect(isAuthorizationDecisionAllowed(null)).toBe(false);
+  });
+
+  it('fail-closes run ready while auth is loading/denied/stale-scoped', () => {
     expect(
       canManuallyRunWorkflow({
         lifecycleReady: true,
-        authProbe: { status: 'loading' },
+        authProbe: { status: 'loading', ...scope },
+        scope,
       }),
     ).toBe(false);
     expect(
       canManuallyRunWorkflow({
         lifecycleReady: true,
-        authProbe: { status: 'denied', reason_code: 'PERMISSION_MISSING' },
+        authProbe: { status: 'denied', reason_code: 'PERMISSION_MISSING', ...scope },
+        scope,
       }),
     ).toBe(false);
     expect(
       canManuallyRunWorkflow({
         lifecycleReady: true,
-        authProbe: { status: 'allowed', reason_code: 'ALLOWED' },
+        authProbe: { status: 'allowed', reason_code: 'ALLOWED', ...scope },
+        scope,
       }),
     ).toBe(true);
     expect(
-      workflowExecutionAuthGuidance({ status: 'denied', reason_code: 'PERMISSION_MISSING' })
+      canManuallyRunWorkflow({
+        lifecycleReady: true,
+        authProbe: {
+          status: 'allowed',
+          reason_code: 'ALLOWED',
+          workflowId: wfIdB,
+          sessionKey,
+          generation: 3,
+        },
+        scope,
+      }),
+    ).toBe(false);
+    expect(
+      isAuthProbeBoundToScope(
+        { status: 'allowed', reason_code: 'ALLOWED', ...scope },
+        { ...scope, generation: 4 },
+      ),
+    ).toBe(false);
+    expect(
+      workflowExecutionAuthGuidance({ status: 'denied', reason_code: 'PERMISSION_MISSING', ...scope })
         ?.message,
     ).toMatch(/workflow\.execute/);
     expect(
-      workflowExecutionAuthGuidance({ status: 'denied', reason_code: 'RESOURCE_GRANT_MISSING' })
+      workflowExecutionAuthGuidance({ status: 'denied', reason_code: 'RESOURCE_GRANT_MISSING', ...scope })
         ?.message,
     ).toMatch(/WORKFLOW/);
     expect(
-      workflowExecutionAuthGuidance({ status: 'denied', reason_code: 'OTHER_CODE' })?.message,
+      workflowExecutionAuthGuidance({ status: 'denied', reason_code: 'OTHER_CODE', ...scope })?.message,
     ).toMatch(/OTHER_CODE/);
     expect(
       runDisabledReason({
@@ -203,7 +259,7 @@ describe('workflowRunReadyUx helpers', () => {
         canRun: false,
         workflowStatus: 'ACTIVE',
         hasPublishedValid: true,
-        authProbe: { status: 'loading' },
+        authProbe: { status: 'loading', ...scope },
       }),
     ).toMatch(/권한 확인/);
   });
@@ -329,6 +385,124 @@ describe('WorkflowDetail run-ready banners', () => {
     expect(screen.queryByRole('button', { name: '실행 확정' })).not.toBeInTheDocument();
   });
 
+  it('blocks POST when submit-time authorization is revoked after allowed', async () => {
+    seedActivePublished();
+    mocks.getWorkflowExecutionAuthorization
+      .mockResolvedValueOnce({ allowed: true, reason_code: 'ALLOWED' })
+      .mockResolvedValueOnce({ allowed: false, reason_code: 'RESOURCE_GRANT_MISSING' });
+    const user = userEvent.setup();
+    renderWithRouter(<WorkflowDetail />, {
+      path: '/workflows/:workflowId',
+      route: `/workflows/${wfId}`,
+    });
+    await user.click(await screen.findByRole('button', { name: '수동 실행' }));
+    await user.click(screen.getByRole('button', { name: '실행 확정' }));
+    expect(await screen.findByText(/실행 직전 확인/)).toBeInTheDocument();
+    expect(mocks.createWorkflowExecution).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '수동 실행' })).toBeDisabled(),
+    );
+  });
+
+  it('on execution POST 403 refreshes authorization without auto-retry', async () => {
+    seedActivePublished();
+    mocks.getWorkflowExecutionAuthorization
+      .mockResolvedValueOnce({ allowed: true, reason_code: 'ALLOWED' })
+      .mockResolvedValue({ allowed: true, reason_code: 'ALLOWED' });
+    mocks.createWorkflowExecution.mockRejectedValue(
+      new ApiError({ status: 403, code: 'FORBIDDEN', message: 'Missing tool grant' }),
+    );
+    const user = userEvent.setup();
+    renderWithRouter(<WorkflowDetail />, {
+      path: '/workflows/:workflowId',
+      route: `/workflows/${wfId}`,
+    });
+    await user.click(await screen.findByRole('button', { name: '수동 실행' }));
+    await user.click(screen.getByRole('button', { name: '실행 확정' }));
+    expect(await screen.findByText(/Missing tool grant/)).toBeInTheDocument();
+    expect(screen.getByText(/실행 권한이 없습니다|mcp\.tool\.execute/)).toBeInTheDocument();
+    await waitFor(() =>
+      expect(mocks.getWorkflowExecutionAuthorization.mock.calls.length).toBeGreaterThanOrEqual(3),
+    );
+    expect(mocks.createWorkflowExecution).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button', { name: '실행 확정' })).not.toBeInTheDocument();
+  });
+
+  it('closes run dialog and clears submit key reuse when workflow route changes', async () => {
+    seedActivePublished(wfId);
+    const user = userEvent.setup();
+    const { router } = renderWithRouter(<WorkflowDetail />, {
+      path: '/workflows/:workflowId',
+      route: `/workflows/${wfId}`,
+      routes: [{ path: '/workflows/:workflowId', element: <WorkflowDetail /> }],
+    });
+    await user.click(await screen.findByRole('button', { name: '수동 실행' }));
+    expect(screen.getByRole('button', { name: '실행 확정' })).toBeInTheDocument();
+    seedActivePublished(wfIdB);
+    mocks.getWorkflowExecutionAuthorization.mockResolvedValue({
+      allowed: true,
+      reason_code: 'ALLOWED',
+    });
+    await router.navigate(`/workflows/${wfIdB}`);
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: '실행 확정' })).not.toBeInTheDocument(),
+    );
+    expect(mocks.createWorkflowExecution).not.toHaveBeenCalled();
+  });
+
+  it('drops delayed allowed response after workflow change', async () => {
+    seedActivePublished(wfId);
+    let resolveFirst: (value: { allowed: boolean; reason_code: string }) => void = () => {};
+    mocks.getWorkflowExecutionAuthorization.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+    const { router } = renderWithRouter(<WorkflowDetail />, {
+      path: '/workflows/:workflowId',
+      route: `/workflows/${wfId}`,
+      routes: [
+        { path: '/workflows/:workflowId', element: <WorkflowDetail /> },
+      ],
+    });
+    expect(await screen.findByTestId('workflow-execution-auth-guidance')).toHaveTextContent(
+      /권한을 확인하는 중/,
+    );
+    seedActivePublished(wfIdB);
+    mocks.getWorkflowExecutionAuthorization.mockResolvedValue({
+      allowed: false,
+      reason_code: 'RESOURCE_GRANT_MISSING',
+    });
+    await router.navigate(`/workflows/${wfIdB}`);
+    expect(await screen.findByTestId('workflow-execution-auth-guidance')).toHaveTextContent(
+      /WORKFLOW|권한을 확인하는 중/,
+    );
+    resolveFirst({ allowed: true, reason_code: 'ALLOWED' });
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: '수동 실행' })).toBeDisabled(),
+    );
+    expect(screen.queryByRole('button', { name: '실행 확정' })).not.toBeInTheDocument();
+  });
+
+  it('does not auto-reopen run dialog for a new session mount', async () => {
+    seedActivePublished();
+    const refreshed = buildAuthContext({
+      permissions: mockEffectivePermissions.permission_codes,
+      session: {
+        ...mockAuthSession,
+        session_id: '99999999-9999-4999-8999-999999999999',
+      },
+    });
+    renderWithRouter(<WorkflowDetail />, {
+      path: '/workflows/:workflowId',
+      route: `/workflows/${wfId}`,
+      authValue: refreshed,
+    });
+    expect(await screen.findByRole('button', { name: '수동 실행' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '실행 확정' })).not.toBeInTheDocument();
+  });
+
   it('keeps form/idempotency run path and surfaces network uncertainty without claiming success', async () => {
     seedActivePublished();
     mocks.createWorkflowExecution.mockRejectedValue(
@@ -360,6 +534,8 @@ describe('WorkflowDetail run-ready banners', () => {
     expect(screen.queryByText(/실행이 생성되었습니다/)).not.toBeInTheDocument();
     await waitFor(() => expect(mocks.createWorkflowExecution).toHaveBeenCalledTimes(1));
     expect(mocks.createWorkflowExecution.mock.calls[0][3]).toMatch(/^[0-9a-f-]{36}$/i);
+    // Preflight auth GET + initial probe
+    expect(mocks.getWorkflowExecutionAuthorization.mock.calls.length).toBeGreaterThanOrEqual(2);
   });
 
   it('on 5xx keeps idempotency key but prioritizes execution-history check over retry', async () => {

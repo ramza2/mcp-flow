@@ -132,7 +132,8 @@ async def get_workflow_execution_authorization(
 ) -> AuthorizationDecision:
     """Read-only preflight for current principal's workflow.execute + WORKFLOW grant.
 
-    Does not create Executions, mutate grants/policies, or accept arbitrary user_id.
+    Does not create Executions or mutate grants/policies. Client-supplied user_id
+    is ignored; authorization is always for CurrentPrincipalDep.
     """
     workflow = await WorkflowService(session).get(workflow_id)
     return await AuthorizationResolver(session).authorize_resource(

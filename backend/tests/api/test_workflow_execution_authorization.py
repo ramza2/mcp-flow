@@ -136,12 +136,20 @@ async def test_openapi_exposes_get_only_execution_authorization(db_app) -> None:
     paths = db_app.openapi()["paths"]
     path = "/api/v1/workflows/{workflow_id}/execution-authorization"
     assert path in paths
-    methods = {m.lower() for m in paths[path] if m.lower() not in {"parameters", "head", "options"}}
+    methods = {
+        m.lower()
+        for m in paths[path]
+        if m.lower() not in {"parameters", "head", "options"}
+    }
     assert methods == {"get"}
-    schema = paths[path]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+    operation = paths[path]["get"]
+    schema = operation["responses"]["200"]["content"]["application/json"]["schema"]
     # AuthorizationDecision fields
     props = schema.get("properties") or schema.get("$ref")
     assert props is not None
+    params = operation.get("parameters") or []
+    param_names = {p.get("name") for p in params if isinstance(p, dict)}
+    assert "user_id" not in param_names
 
 
 @pytest.mark.asyncio
@@ -192,6 +200,55 @@ async def test_role_inherited_grant_allowed(
     response = await authz_client.get(_url(wf_id))
     assert response.status_code == 200, response.text
     assert response.json() == {"allowed": True, "reason_code": "ALLOWED"}
+
+
+@pytest.mark.asyncio
+async def test_client_supplied_user_id_ignored_current_principal_only(
+    authz_client: AsyncClient,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Query/body user_id must not switch the decision to another user."""
+    from app.auth.passwords import hash_password
+    from app.domain.enums import UserStatus
+    from app.repositories.user import UserRepository
+
+    current_user_id = authz_client.authz_user_id  # type: ignore[attr-defined]
+    wf_id = await _create_workflow(db_session_factory)
+
+    async with db_session_factory() as session:
+        other = await UserRepository(session).create(
+            username=f"other-authz-{uuid.uuid4().hex[:8]}",
+            display_name="Other Authz",
+            email=f"other-authz-{uuid.uuid4().hex[:8]}@example.com",
+            status=UserStatus.ACTIVE,
+        )
+        await UserRepository(session).set_password_hash(
+            other.id, hash_password("correct-horse-battery-staple")
+        )
+        await session.commit()
+        other_id = other.id
+
+    # Only the *other* user has execute permission + WORKFLOW grant.
+    await _grant_workflow_execute_role(db_session_factory, user_id=other_id)
+    await _grant_workflow_resource(
+        db_session_factory, workflow_id=wf_id, user_id=other_id
+    )
+    # Current principal has neither permission nor grant.
+    await _grant_workflow_execute_role(
+        db_session_factory, user_id=current_user_id, with_permission=False
+    )
+
+    response = await authz_client.get(
+        _url(wf_id),
+        params={"user_id": str(other_id)},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["allowed"] is False
+    assert body["reason_code"] in {"PERMISSION_MISSING", "RESOURCE_GRANT_MISSING"}
+    assert body != {"allowed": True, "reason_code": "ALLOWED"}
+    assert "grants" not in body
+    assert str(other_id) not in response.text
 
 
 @pytest.mark.asyncio

@@ -944,11 +944,13 @@ GET   /workflows/{workflow_id}/impact
 ```
 
 `GET .../execution-authorization` is a read-only UX preflight for the **current**
-Session principal only (`CurrentPrincipalDep`; arbitrary `user_id` is rejected).
-It reuses Workflow lookup + `AuthorizationResolver.authorize_resource` for
-`workflow.execute` + exact `WORKFLOW` ResourceGrant (direct or role-inherited).
-Response is `AuthorizationDecision` (`allowed`, `reason_code`). It does not
-create Executions, mutate grants/policies, expose other users' grants, or change
+Session principal only (`CurrentPrincipalDep`). Any client-supplied `user_id`
+(query/body/header) is ignored; authorization is always fixed to the current
+principal. Other users' authorization cannot be queried. It reuses Workflow
+lookup + `AuthorizationResolver.authorize_resource` for `workflow.execute` +
+exact `WORKFLOW` ResourceGrant (direct or role-inherited). Response is
+`AuthorizationDecision` (`allowed`, `reason_code`). It does not create
+Executions, mutate grants/policies, expose other users' grants, or change
 execution-creation authorization. Missing Workflow → 404; unauthenticated →
 existing Session auth failure.
 

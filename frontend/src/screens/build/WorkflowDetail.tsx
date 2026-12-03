@@ -21,12 +21,16 @@ import {
   buildWorkflowRunReadySteps,
   canManuallyRunWorkflow,
   formatWorkflowDetailActionError,
+  formatWorkflowRunAuthRecheckFailure,
   formatWorkflowRunSubmitError,
+  isAuthProbeBoundToScope,
+  isAuthorizationDecisionAllowed,
   nextWorkflowRunReadyAction,
   publishDisabledReason,
   runDisabledReason,
   workflowExecutionAuthGuidance,
   type WorkflowExecutionAuthProbe,
+  type WorkflowExecutionAuthScope,
 } from './workflowRunReadyUx';
 
 /** Initial server-side DRAFT is intentionally incomplete and must be edited + validated. */
@@ -45,7 +49,7 @@ export function initialWorkflowPlan(workflow: WorkflowDto) {
 export default function WorkflowDetail() {
   const { workflowId } = useParams();
   const navigate = useNavigate();
-  const { user, status: authStatus } = useAuth();
+  const { user, session, status: authStatus } = useAuth();
   const [tab, setTab] = useState('overview');
   const [workflow, setWorkflow] = useState<WorkflowDto | null>(null);
   const [versions, setVersions] = useState<WorkflowVersionDto[]>([]);
@@ -65,7 +69,23 @@ export default function WorkflowDetail() {
   const [actionSuccess, setActionSuccess] = useState<string | null>(null);
   const [authProbe, setAuthProbe] = useState<WorkflowExecutionAuthProbe>({ status: 'idle' });
   const [authReloadToken, setAuthReloadToken] = useState(0);
+  const [authGeneration, setAuthGeneration] = useState(0);
   const authRequestGen = useRef(0);
+  const sessionKey = session?.session_id && user?.id
+    ? `${user.id}:${session.session_id}`
+    : '';
+
+  const resetRunDialogState = useCallback(() => {
+    setRunOpen(false);
+    setPublishOpen(false);
+    setStatusTarget(null);
+    setRunInputs('{}');
+    setRunFormValues({});
+    setRunFormIncluded({});
+    setRunMode('form');
+    setRunKey('');
+    setRunInputError(null);
+  }, []);
 
   const load = useCallback(() => {
     if (!workflowId) return () => {};
@@ -90,28 +110,59 @@ export default function WorkflowDetail() {
 
   useEffect(() => load(), [load]);
 
+  // Workflow / session change must not reuse confirm dialog, inputs, or Idempotency-Key.
+  useEffect(() => {
+    resetRunDialogState();
+  }, [workflowId, sessionKey, resetRunDialogState]);
+
   const refreshExecutionAuthorization = useCallback(() => {
+    // Invalidate current allowed immediately so UI fail-closes before the next fetch settles.
+    const gen = ++authRequestGen.current;
+    setAuthGeneration(gen);
+    if (workflowId && sessionKey && authStatus === 'authenticated') {
+      setAuthProbe({
+        status: 'loading',
+        workflowId,
+        sessionKey,
+        generation: gen,
+      });
+    } else {
+      setAuthProbe({ status: 'idle' });
+    }
     setAuthReloadToken((token) => token + 1);
-  }, []);
+  }, [workflowId, sessionKey, authStatus]);
 
   useEffect(() => {
-    if (!workflowId || authStatus !== 'authenticated' || !user?.id) {
-      authRequestGen.current += 1;
+    if (!workflowId || authStatus !== 'authenticated' || !sessionKey) {
+      const gen = ++authRequestGen.current;
+      setAuthGeneration(gen);
       setAuthProbe({ status: 'idle' });
       return;
     }
     const controller = new AbortController();
     const gen = ++authRequestGen.current;
-    setAuthProbe({ status: 'loading' });
+    const scope: WorkflowExecutionAuthScope = {
+      workflowId,
+      sessionKey,
+      generation: gen,
+    };
+    setAuthGeneration(gen);
+    // Invalidate previous target / generation allowed immediately (render fail-closed).
+    setAuthProbe({ status: 'loading', ...scope });
     getWorkflowExecutionAuthorization(workflowId, controller.signal)
       .then((decision) => {
         if (gen !== authRequestGen.current) return;
-        if (decision.allowed) {
-          setAuthProbe({ status: 'allowed', reason_code: decision.reason_code || 'ALLOWED' });
+        if (isAuthorizationDecisionAllowed(decision)) {
+          setAuthProbe({
+            status: 'allowed',
+            reason_code: typeof decision.reason_code === 'string' ? decision.reason_code : 'ALLOWED',
+            ...scope,
+          });
         } else {
           setAuthProbe({
             status: 'denied',
-            reason_code: decision.reason_code || 'UNKNOWN',
+            reason_code: typeof decision.reason_code === 'string' ? decision.reason_code : 'UNKNOWN',
+            ...scope,
           });
         }
       })
@@ -122,15 +173,19 @@ export default function WorkflowDetail() {
           status: 'error',
           message: apiErr?.message,
           requestId: apiErr?.requestId ?? undefined,
+          ...scope,
         });
       });
     return () => {
       controller.abort();
-      // Invalidate in-flight response for workflow/session changes.
-      authRequestGen.current += 1;
     };
-  }, [workflowId, authStatus, user?.id, authReloadToken]);
+  }, [workflowId, authStatus, sessionKey, authReloadToken]);
 
+  const authScope: WorkflowExecutionAuthScope = {
+    workflowId: workflowId ?? '',
+    sessionKey,
+    generation: authGeneration,
+  };
   const draft = versions.find(version => version.status === 'DRAFT');
   const current = versions.find(version => version.id === workflow?.current_version_id);
   const canPublish = Boolean(draft && draft.validation_status === 'VALID'
@@ -139,7 +194,7 @@ export default function WorkflowDetail() {
   const hasPublishedCurrent = Boolean(current && current.status === 'PUBLISHED' && current.validation_status === 'VALID');
   const canActivate = Boolean(hasPublishedCurrent && (workflow?.status === 'DRAFT' || workflow?.status === 'INACTIVE'));
   const lifecycleReady = Boolean(workflow?.status === 'ACTIVE' && hasPublishedCurrent);
-  const canRun = canManuallyRunWorkflow({ lifecycleReady, authProbe });
+  const canRun = canManuallyRunWorkflow({ lifecycleReady, authProbe, scope: authScope });
   const draftValidated = Boolean(
     draft
       && draft.validation_status === 'VALID'
@@ -153,11 +208,15 @@ export default function WorkflowDetail() {
     isActive: workflow?.status === 'ACTIVE',
     authAllowed: canRun,
   });
+  const scopedAuthProbe: WorkflowExecutionAuthProbe =
+    authProbe.status === 'idle' || isAuthProbeBoundToScope(authProbe, authScope)
+      ? authProbe
+      : { status: 'loading', ...authScope };
   const nextRunReady = nextWorkflowRunReadyAction(runReadySteps, {
     lifecycleReady,
-    authProbe,
+    authProbe: scopedAuthProbe,
   });
-  const authGuidance = workflowExecutionAuthGuidance(authProbe);
+  const authGuidance = workflowExecutionAuthGuidance(scopedAuthProbe);
   const publishBlockedReason = publishDisabledReason({
     busy,
     hasDraft: Boolean(draft),
@@ -176,7 +235,7 @@ export default function WorkflowDetail() {
         canRun,
         workflowStatus: workflow.status,
         hasPublishedValid: hasPublishedCurrent,
-        authProbe,
+        authProbe: scopedAuthProbe,
       })
     : null;
   const inputDefinitions = current ? planInputDefinitions(current.plan_definition) : {};
@@ -311,32 +370,109 @@ export default function WorkflowDetail() {
       setRunInputError(parsed.error);
       return;
     }
+    const submitWorkflowId = workflow.id;
+    const submitVersionId = current.id;
+    const submitSessionKey = sessionKey;
+    const submitGen = authGeneration;
+    const submitKey = runKey;
+    let postedExecution = false;
     setBusy(true);
     setRunInputError(null);
     setActionError(null);
     try {
-      // Recheck the exact immutable version and Workflow activation before any execution write.
-      const [latestWorkflow, latestVersion] = await Promise.all([
-        getWorkflow(workflow.id), getWorkflowVersion(workflow.id, current.id),
-      ]);
+      // Recheck immutable version, activation, and current-principal execution authorization.
+      let latestWorkflow;
+      let latestVersion;
+      let latestAuth;
+      try {
+        [latestWorkflow, latestVersion, latestAuth] = await Promise.all([
+          getWorkflow(submitWorkflowId),
+          getWorkflowVersion(submitWorkflowId, submitVersionId),
+          getWorkflowExecutionAuthorization(submitWorkflowId),
+        ]);
+      } catch (preflightErr) {
+        const apiErr = isApiError(preflightErr) ? preflightErr : null;
+        setRunOpen(false);
+        setRunInputError(formatWorkflowRunAuthRecheckFailure('error', {
+          message: apiErr?.message,
+        }));
+        setActionError(formatWorkflowRunAuthRecheckFailure('error', {
+          message: apiErr?.message,
+        }));
+        setAuthProbe({
+          status: 'error',
+          message: apiErr?.message,
+          requestId: apiErr?.requestId ?? undefined,
+          workflowId: submitWorkflowId,
+          sessionKey: submitSessionKey,
+          generation: submitGen,
+        });
+        refreshExecutionAuthorization();
+        return;
+      }
+      if (
+        submitGen !== authRequestGen.current
+        || submitWorkflowId !== workflowId
+        || submitSessionKey !== sessionKey
+      ) {
+        setRunOpen(false);
+        setRunInputError(formatWorkflowRunAuthRecheckFailure('stale'));
+        setActionError(formatWorkflowRunAuthRecheckFailure('stale'));
+        return;
+      }
       if (latestWorkflow.lock_version !== workflow.lock_version
         || latestWorkflow.status !== 'ACTIVE'
-        || latestWorkflow.current_version_id !== current.id
+        || latestWorkflow.current_version_id !== submitVersionId
         || latestVersion.status !== 'PUBLISHED'
         || latestVersion.validation_status !== 'VALID'
         || latestVersion.content_hash !== current.content_hash) {
         setActionError('워크플로 또는 게시 버전 상태가 변경되었습니다. 다시 확인해 주세요.');
         setRunOpen(false);
         load();
+        refreshExecutionAuthorization();
         return;
       }
-      const result = await createWorkflowExecution(workflow.id, current.id, parsed.value, runKey);
+      if (!isAuthorizationDecisionAllowed(latestAuth)) {
+        const reason = typeof latestAuth.reason_code === 'string' ? latestAuth.reason_code : 'UNKNOWN';
+        setAuthProbe({
+          status: 'denied',
+          reason_code: reason,
+          workflowId: submitWorkflowId,
+          sessionKey: submitSessionKey,
+          generation: submitGen,
+        });
+        const message = formatWorkflowRunAuthRecheckFailure('denied', { reason_code: reason });
+        setRunOpen(false);
+        setRunInputError(message);
+        setActionError(message);
+        return;
+      }
+      setAuthProbe({
+        status: 'allowed',
+        reason_code: typeof latestAuth.reason_code === 'string' ? latestAuth.reason_code : 'ALLOWED',
+        workflowId: submitWorkflowId,
+        sessionKey: submitSessionKey,
+        generation: submitGen,
+      });
+      postedExecution = true;
+      const result = await createWorkflowExecution(
+        submitWorkflowId,
+        submitVersionId,
+        parsed.value,
+        submitKey,
+      );
       setRunOpen(false);
       navigate(`/executions/${result.id}`);
     } catch (err) {
-      setRunInputError(
-        formatWorkflowRunSubmitError(isApiError(err) ? err : null),
-      );
+      const apiErr = isApiError(err) ? err : null;
+      const message = formatWorkflowRunSubmitError(apiErr);
+      setRunInputError(message);
+      if (postedExecution && apiErr?.status === 403) {
+        // Refresh readiness from server; never auto-retry the execution POST.
+        setRunOpen(false);
+        setActionError(message);
+        refreshExecutionAuthorization();
+      }
     } finally {
       setBusy(false);
     }

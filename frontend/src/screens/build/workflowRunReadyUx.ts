@@ -25,25 +25,57 @@ export type WorkflowRunReadyStep = {
 export const WORKFLOW_RUN_READY_FLOW_LABEL =
   '초안 → 검증 → 게시 → 활성화 → 실행 가능';
 
-/** Server execution-authorization probe state (fail-closed until allowed). */
+/** Bound server execution-authorization probe (fail-closed until current-scope allowed). */
+export type WorkflowExecutionAuthScope = {
+  workflowId: string;
+  sessionKey: string;
+  generation: number;
+};
+
 export type WorkflowExecutionAuthProbe =
   | { status: 'idle' }
-  | { status: 'loading' }
-  | { status: 'allowed'; reason_code: string }
-  | { status: 'denied'; reason_code: string }
-  | { status: 'error'; message?: string; requestId?: string };
+  | ({ status: 'loading' } & WorkflowExecutionAuthScope)
+  | ({ status: 'allowed'; reason_code: string } & WorkflowExecutionAuthScope)
+  | ({ status: 'denied'; reason_code: string } & WorkflowExecutionAuthScope)
+  | ({
+      status: 'error';
+      message?: string;
+      requestId?: string;
+    } & WorkflowExecutionAuthScope);
+
+/** Strict server decision gate — only boolean true counts. */
+export function isAuthorizationDecisionAllowed(decision: {
+  allowed?: unknown;
+  reason_code?: unknown;
+} | null | undefined): boolean {
+  return Boolean(decision) && decision!.allowed === true;
+}
+
+export function isAuthProbeBoundToScope(
+  probe: WorkflowExecutionAuthProbe,
+  scope: WorkflowExecutionAuthScope,
+): boolean {
+  if (probe.status === 'idle') return false;
+  return (
+    probe.workflowId === scope.workflowId
+    && probe.sessionKey === scope.sessionKey
+    && probe.generation === scope.generation
+  );
+}
 
 export function buildWorkflowRunReadySteps(input: {
   hasDraft: boolean;
   draftValidated: boolean;
   hasPublishedValid: boolean;
   isActive: boolean;
-  /** When provided, run ready requires server allowed=true (fail-closed otherwise). */
+  /**
+   * Must be exactly true for run ready. Missing/false/undefined → fail-closed
+   * (lifecycle alone never enables manual run).
+   */
   authAllowed?: boolean;
 }): WorkflowRunReadyStep[] {
   const lifecycleReady = input.isActive && input.hasPublishedValid;
-  const runnable =
-    input.authAllowed === undefined ? lifecycleReady : lifecycleReady && input.authAllowed;
+  const runnable = lifecycleReady && input.authAllowed === true;
   return [
     { id: 'draft', label: '초안', done: input.hasDraft || input.hasPublishedValid },
     { id: 'validate', label: '검증', done: input.draftValidated || input.hasPublishedValid },
@@ -134,8 +166,13 @@ export function activateDisabledReason(input: {
   return '활성화하려면 검증된 게시 버전이 현재 버전으로 있어야 합니다. 자동으로 활성화하지 않습니다.';
 }
 
-export function isWorkflowExecutionAuthAllowed(probe: WorkflowExecutionAuthProbe): boolean {
-  return probe.status === 'allowed';
+export function isWorkflowExecutionAuthAllowed(
+  probe: WorkflowExecutionAuthProbe,
+  scope?: WorkflowExecutionAuthScope,
+): boolean {
+  if (probe.status !== 'allowed') return false;
+  if (scope && !isAuthProbeBoundToScope(probe, scope)) return false;
+  return true;
 }
 
 export function workflowExecutionAuthGuidance(probe: WorkflowExecutionAuthProbe): {
@@ -229,12 +266,40 @@ export function runDisabledReason(input: {
   return 'ACTIVE 워크플로의 검증된 게시 버전과 유효한 실행 권한이 필요합니다.';
 }
 
-/** Lifecycle ready AND server allowed=true — never treat as execution completed. */
+/** Lifecycle ready AND current-scope server allowed===true — never execution completed. */
 export function canManuallyRunWorkflow(input: {
   lifecycleReady: boolean;
   authProbe: WorkflowExecutionAuthProbe;
+  scope: WorkflowExecutionAuthScope;
 }): boolean {
-  return input.lifecycleReady && isWorkflowExecutionAuthAllowed(input.authProbe);
+  return (
+    input.lifecycleReady
+    && isWorkflowExecutionAuthAllowed(input.authProbe, input.scope)
+  );
+}
+
+/** Korean copy when submit-time auth recheck fails or goes stale. */
+export function formatWorkflowRunAuthRecheckFailure(
+  kind: 'denied' | 'error' | 'stale',
+  decision?: { reason_code?: string; message?: string } | null,
+): string {
+  if (kind === 'stale') {
+    return '워크플로 또는 세션이 바뀌어 이전 실행 권한 확인은 무효입니다. 권한을 다시 확인한 뒤 실행하세요. 자동으로 재시도하지 않습니다.';
+  }
+  if (kind === 'error') {
+    const detail = (decision?.message ?? '').trim();
+    return detail
+      ? `${detail} 실행 직전 권한 확인에 실패했습니다. 실행 요청을 보내지 않았습니다. 「권한 다시 확인」 후 다시 시도하세요.`
+      : '실행 직전 권한 확인에 실패했습니다. 실행 요청을 보내지 않았습니다. 「권한 다시 확인」 후 다시 시도하세요.';
+  }
+  const reason = decision?.reason_code;
+  if (reason === 'PERMISSION_MISSING') {
+    return '실행 직전 확인에서 workflow.execute 기능 권한이 없습니다. 실행 요청을 보내지 않았습니다. 관리자에게 역할 권한을 확인하세요.';
+  }
+  if (reason === 'RESOURCE_GRANT_MISSING') {
+    return '실행 직전 확인에서 이 워크플로 WORKFLOW 접근 권한이 없습니다. 실행 요청을 보내지 않았습니다. 관리자에게 사용자·역할 grant를 확인하세요.';
+  }
+  return `실행 직전 권한 확인에 실패했습니다(${reason ?? 'UNKNOWN'}). 실행 요청을 보내지 않았습니다. 권한을 다시 확인하세요.`;
 }
 
 function isNetworkUncertainty(err: {
