@@ -63,6 +63,19 @@ export function getWorkflow(workflowId: string, signal?: AbortSignal) {
   return apiRequest<WorkflowDto>(`/workflows/${workflowId}`, { signal });
 }
 
+/** Current principal only — AuthorizationDecision for workflow.execute + WORKFLOW grant. */
+export interface WorkflowExecutionAuthorizationDto {
+  allowed: boolean;
+  reason_code: string;
+}
+
+export function getWorkflowExecutionAuthorization(workflowId: string, signal?: AbortSignal) {
+  return apiRequest<WorkflowExecutionAuthorizationDto>(
+    `/workflows/${workflowId}/execution-authorization`,
+    { signal },
+  );
+}
+
 /** Optimistic concurrency is enforced by the server's Workflow.lock_version. */
 export function changeWorkflowStatus(workflowId: string, status: WorkflowStatus, lockVersion: number) {
   return apiRequest<WorkflowDto>(`/workflows/${workflowId}`, {
@@ -127,9 +140,10 @@ export function createWorkflowExecution(
   versionId: string,
   inputs: Record<string, JsonValue>,
   idempotencyKey: string,
+  signal?: AbortSignal,
 ) {
   return apiRequest<WorkflowExecutionCreateResult>(`/workflows/${workflowId}/versions/${versionId}/executions`, {
-    method: 'POST', body: { inputs }, headers: { 'Idempotency-Key': idempotencyKey },
+    method: 'POST', body: { inputs }, headers: { 'Idempotency-Key': idempotencyKey }, signal,
   });
 }
 

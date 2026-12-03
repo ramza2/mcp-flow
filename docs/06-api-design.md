@@ -930,6 +930,7 @@ AgentRequest `requester_id`와 동일한 authenticated principal만 생성할 �
 GET   /workflows
 POST  /workflows
 GET   /workflows/{workflow_id}
+GET   /workflows/{workflow_id}/execution-authorization
 PATCH /workflows/{workflow_id}
 GET   /workflows/{workflow_id}/versions
 POST  /workflows/{workflow_id}/versions
@@ -941,6 +942,17 @@ POST  /workflows/{workflow_id}/versions/{version_id}/deprecate
 POST  /workflows/{workflow_id}/versions/{version_id}/executions
 GET   /workflows/{workflow_id}/impact
 ```
+
+`GET .../execution-authorization` is a read-only UX preflight for the **current**
+Session principal only (`CurrentPrincipalDep`). Any client-supplied `user_id`
+(query/body/header) is ignored; authorization is always fixed to the current
+principal. Other users' authorization cannot be queried. It reuses Workflow
+lookup + `AuthorizationResolver.authorize_resource` for `workflow.execute` +
+exact `WORKFLOW` ResourceGrant (direct or role-inherited). Response is
+`AuthorizationDecision` (`allowed`, `reason_code`). It does not create
+Executions, mutate grants/policies, expose other users' grants, or change
+execution-creation authorization. Missing Workflow → 404; unauthenticated →
+existing Session auth failure.
 
 `PUT .../plan`은 `DRAFT` Version에서만 허용한다. Incomplete DRAFT Plan objects may be
 saved; save resets `validation_status=INVALID`, clears `validation_report`, and clears

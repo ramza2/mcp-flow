@@ -138,7 +138,8 @@ PRIVATE 등 공개 범위도 서버가 반환한 범위만 표시하고, 목록 
 ACTIVE Tool을 조회해 명시적으로 선택·확인한 뒤, 동일한 개별 ResourceGrant API로
 부여할 수 있다. 미설정/조회 실패 정책은 추천에서 제외하고, AgentVersion Tool Grant와
 실행자의 `mcp.tool.execute` Permission·실행 직전 재검증은 별도로 유지한다.
-실행 준비 상태의 유효 권한 연동은 별도 UX 범위로 둔다.
+WorkflowDetail 실행 준비는 `GET /workflows/{id}/execution-authorization`로
+현재 사용자 유효 권한을 확인한다(기능 권한 목록만으로 실행 가능으로 추정하지 않음).
 
 ---
 
@@ -709,6 +710,7 @@ Tool Grant API는 Version 단위다.
 - Approvals·ApprovalDetail 초보자 UX(2026-11-17): 목록/상세에 `요청 확인 → 내용·위험 검토 → 승인/거절` 진행 안내와 Approval 상태별 의미·다음 행동을 한국어로 표시한다. 권한 부족·만료·중복 결정·Empty·403·충돌·실패 사유를 안내하고, Approval PENDING과 Execution WAITING_APPROVAL을 혼동하지 않으며 승인 후 즉시 실행 완료/RUNNING을 보장하지 않는다고 명시한다. 자동 결정·DB·API·권한·정책·상태전이는 변경하지 않는다.
 - 실행 목록 한국어 UX(2026-11-18): `/executions` 제목·테이블·필터·정렬·상태·빈 목록 문구를 한국어로 표시하며 `labelExecutionStatus`/`labelExecutionSource` 등 domain 라벨을 재사용한다. 필터·정렬 API value, 검색·페이지네이션·라우팅은 유지한다.
 - WorkflowDetail 실행 준비 UX(2026-11-18): 상세에 `초안 → 검증 → 게시 → 활성화 → 실행 가능` 진행 안내와 버튼 비활성 사유·다음 행동을 본문에 표시한다. ACTIVE+유효 게시 버전은 실행 가능이지 실행 완료가 아니며 실행 이력 없이 완료로 추정하지 않는다. 5xx·네트워크 등 결과 불명확 시 실행 목록 확인을 우선하고 무조건 재시도를 유도하지 않는다. 기존 입력 폼·JSON·idempotency key·버전 재검증·실행 상세 이동과 API·권한·상태전이는 유지하며 자동 실행·자동 재시도는 추가하지 않는다.
+- WorkflowDetail 실행 권한 안내 UX-05F2(2026-12-03): lifecycle 준비에 더해 서버 `execution-authorization`의 `allowed=true`가 확인될 때만 수동 실행을 활성한다. 권한 조회 중·실패·미확인은 fail-closed이며 한글 reason 안내와 관리자 접근 권한 화면 링크·「권한 다시 확인」을 제공한다. 실제 실행의 Tool 권한·정책 재검증과 Form/JSON·Idempotency-Key는 유지한다.
 - RBAC-UX01 Session 권한 표시(2026-11-18): `PermissionGate`·사이드바 메뉴가 Mock 권한 대신 `GET /auth/permissions` 유효 코드(정식 catalog)를 사용한다. 대응 불명확 항목(워크플로 목록, 사용자/역할/모델/Jobs/설정 등)은 게이트 없이 기존 표시를 보존한다. 부모 메뉴는 허용 하위가 있을 때만 표시한다. 역할 생성·자동 권한 부여·DB/CSRF/상태전이는 변경하지 않는다.
 - MCP 도구 실행 정책 한국어 UX(2026-11-13): 정책 부재 안내·정책 생성/수정 화면의 위험도·자동 선택·사용자 확인·승인·실행 제한·재시도·데이터 분류 항목을 한국어로 표시한다. 화면 기본 입력값이 저장된 정책이나 자동 생성된 정책을 의미하지 않음을 명시한다. 정책 JSON 입력은 기존 객체 형식과 nullable 계약을 유지하며, 승인 정책 연결 미지원 제약·canonical 위험 분류·409 동시 수정 처리와 저장 API를 변경하지 않는다.
 - MCP 도구 수동 실행 UX 보완(2026-11-16): 실제 E2E에서 관찰된 ToolPolicy 누락(409)은 실행 정책 탭으로 즉시 이동, 실행 권한/ResourceGrant 부족(403)은 관리자 역할·사용자별 도구 접근 권한 화면으로 이동할 수 있게 안내한다. UI가 정책/권한을 자동 생성하거나 부여하지 않으며 Backend의 fail-closed 검사는 유지한다. 저장된 실행 상태가 `FAILED`/`TIMED_OUT`이면 '아직 실행 중' 대신 종료된 오류라고 정확히 설명하고 기존 실행 상세에서 오류 코드를 확인하도록 한다.
@@ -1032,3 +1034,15 @@ WorkflowVersion 서버 보고서의 실제 code 및 step_id를 한글 확인 항
 조회·부여·회수한다. `workflow.execute` Permission과 직접 grant·역할 상속 grant 구분을
 안내하고, MCP_TOOL 관리 및 SafeReadOnlyGrantPicker는 유지한다. 실행 준비 상태 연동은
 포함하지 않는다.
+
+
+### UX-05F2 Workflow 실행 준비 유효 권한 안내
+
+WorkflowDetail은 lifecycle(ACTIVE + PUBLISHED/VALID)과
+`GET /workflows/{id}/execution-authorization`의 `allowed=true`가 모두 확인될 때만
+수동 실행을 활성한다. 조회 중·실패·미확인은 fail-closed이며 「권한 다시 확인」을
+제공한다. `PERMISSION_MISSING` / `RESOURCE_GRANT_MISSING` / 기타 `reason_code`를
+한글로 안내하고 관리자 사용자·역할의 도구·Workflow 접근 권한 설정으로 유도한다.
+Workflow/세션 변경 시 이전 응답을 무효화한다. 확인창·submit은 동일 조건을 쓰며,
+실제 실행 시 기존 서버 Tool 권한·정책 재검증은 유지한다(실행 가능 ≠ 실행 완료).
+Form/JSON·Idempotency-Key·실패·재시도 UX는 유지한다.

@@ -9,6 +9,8 @@ from fastapi import APIRouter, Header, Query, Response, status
 
 from app.api.dependencies import CurrentPrincipalDep, DbSessionDep
 from app.core.errors import AppError
+from app.domain.enums import ResourceGrantResourceType
+from app.schemas.auth import AuthorizationDecision
 from app.schemas.workflow import (
     WorkflowCreate,
     WorkflowExecutionCreateRequest,
@@ -22,6 +24,7 @@ from app.schemas.workflow import (
     WorkflowVersionResponse,
     WorkflowVersionValidationResponse,
 )
+from app.services.authorization import AuthorizationResolver
 from app.services.workflow import WorkflowService
 from app.services.workflow_execution_creation import WorkflowExecutionCreationService
 from app.services.workflow_version import WorkflowVersionService
@@ -116,6 +119,29 @@ async def get_workflow(
 ) -> WorkflowResponse:
     workflow = await WorkflowService(session).get(workflow_id)
     return WorkflowResponse.model_validate(workflow)
+
+
+@router.get(
+    "/{workflow_id}/execution-authorization",
+    response_model=AuthorizationDecision,
+)
+async def get_workflow_execution_authorization(
+    session: DbSessionDep,
+    principal: CurrentPrincipalDep,
+    workflow_id: uuid.UUID,
+) -> AuthorizationDecision:
+    """Read-only preflight for current principal's workflow.execute + WORKFLOW grant.
+
+    Does not create Executions or mutate grants/policies. Client-supplied user_id
+    is ignored; authorization is always for CurrentPrincipalDep.
+    """
+    workflow = await WorkflowService(session).get(workflow_id)
+    return await AuthorizationResolver(session).authorize_resource(
+        principal.user_id,
+        permission_code="workflow.execute",
+        resource_type=ResourceGrantResourceType.WORKFLOW,
+        resource_id=workflow.id,
+    )
 
 
 @router.patch("/{workflow_id}", response_model=WorkflowResponse)
