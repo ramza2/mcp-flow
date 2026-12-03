@@ -105,7 +105,7 @@ export default function Roles() {
 
   return (
     <div>
-      <PageHeader title="역할 및 권한" description="실제 등록된 역할의 기능 권한과 MCP 도구 접근 권한을 관리합니다." />
+      <PageHeader title="역할 및 권한" description="실제 등록된 역할의 기능 권한과 도구·Workflow 접근 권한을 관리합니다." />
       {loading && <LoadingSkeleton />}
       {!loading && forbidden && <PermissionDenied />}
       {!loading && error && <ErrorState message={error} onRetry={() => setRetry(value => value + 1)} />}
@@ -136,14 +136,18 @@ export default function Roles() {
               <>
                 <div className="flex gap-2 border-b border-slate-200 pb-2">
                   <Button size="sm" variant={tab === 'permissions' ? 'primary' : 'outline'} onClick={() => setTab('permissions')}>기능 권한</Button>
-                  <Button size="sm" variant={tab === 'grants' ? 'primary' : 'outline'} onClick={() => setTab('grants')}>MCP 도구 접근 권한</Button>
+                  <Button size="sm" variant={tab === 'grants' ? 'primary' : 'outline'} onClick={() => setTab('grants')}>도구·Workflow 접근 권한</Button>
                 </div>
                 {tab === 'permissions' && (
                   <>
                     <div className="flex flex-wrap justify-between items-center gap-2">
                       <div>
                         <h3 className="text-sm font-semibold text-slate-800">{role.name} — 기능 권한</h3>
-                        <p className="text-xs text-slate-500 mt-1">도구 실행에는 <code>mcp.tool.execute</code> 및 해당 MCP_TOOL ResourceGrant가 모두 필요합니다.</p>
+                        <p className="text-xs text-slate-500 mt-1">
+                          도구 실행에는 <code>mcp.tool.execute</code>와 해당 MCP_TOOL ResourceGrant가,
+                          Workflow 실행에는 <code>workflow.execute</code>와 해당 WORKFLOW ResourceGrant가 모두 필요합니다.
+                          직접 grant와 역할 상속 grant는 별개입니다.
+                        </p>
                       </div>
                       <div className="flex gap-2">
                         <Button size="sm" variant="outline" disabled={saving} onClick={() => setSelected(permissions.map(p => p.id))}>전체 선택</Button>

@@ -53,7 +53,7 @@ export default function Users() {
 
   return (
     <div>
-      <PageHeader title="사용자 관리" description="사용자별 역할과 MCP 도구 접근 권한을 관리합니다." />
+      <PageHeader title="사용자 관리" description="사용자별 역할과 도구·Workflow 접근 권한을 관리합니다." />
       <div className="p-6">
         {loading && <LoadingSkeleton />}
         {!loading && forbidden && <PermissionDenied />}
