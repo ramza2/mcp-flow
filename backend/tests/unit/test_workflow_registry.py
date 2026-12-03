@@ -1321,7 +1321,7 @@ async def test_validate_required_step_output_binding_valid(
 async def test_validate_uses_pinned_tool_version_schema_not_ui(
     db_session: AsyncSession,
 ) -> None:
-    """Pinned ToolVersion.required is authoritative even if bindings look complete for a different shape."""
+    """Pinned ToolVersion.required is authoritative despite bindings for a different shape."""
 
     workflow = await _create_workflow(db_session)
     versions = WorkflowVersionService(db_session)
