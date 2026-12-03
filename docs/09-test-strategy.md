@@ -2157,3 +2157,7 @@ FOR_EACH 신규 부모 및 본문 canonical 구조, 입력 정의 보존·충돌
 ### UX-05D 검증 안내 회귀
 
 실제 WorkflowVersion 오류 코드와 유일한 step_id 매핑, 미확인·누락·중복 ID 처리, 불일치 해시·미저장·게시 버전에서 수정 바로가기 차단, 미검증/실패/통과 상태, SKIPPED 표시, 전체 오류 확장과 원본 보고서 보존, 단계 이동 시 Plan/저장/검증/게시 무변경을 검증한다.
+
+### UX-05E3 필수 Tool Binding 검증 회귀
+
+고정 `ToolVersion.input_schema.required` 대비 TOOL `config.bindings` 누락 → `PLAN_BINDING_INVALID` + INVALID + 게시 차단, 일부 필수만 누락, optional 생략은 VALID, `STEP_OUTPUT`/`PLAN_INPUT` 등 허용 kind 존재 시 VALID, 고정 스키마 기준(UI 스키마 대체 금지), stale VALID 증적 게시 우회 방지, 한글 누락 필드 안내 및 해당 단계 이동을 검증한다.

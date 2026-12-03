@@ -946,12 +946,18 @@ GET   /workflows/{workflow_id}/impact
 saved; save resets `validation_status=INVALID`, clears `validation_report`, and clears
 `workflow_version_tool_refs`.
 
-`POST .../validate` is the authoritative DRAFT validation action (static Plan + ToolVersion
-+ ApprovalPolicy dependency checks). It does not create Execution, call MCP/LLM, or
-resolve Secrets.
+`POST .../validate` is the authoritative DRAFT validation action (static Plan + pinned
+ToolVersion availability + `ToolVersion.input_schema.required` vs TOOL `config.bindings`
+presence + ApprovalPolicy dependency checks). Missing required Binding keys emit
+`PLAN_BINDING_INVALID` with `step_id` and `details.missing_field`. Optional schema
+properties are not forced. Binding kinds already allowed by Execution Plan v1
+(`LITERAL` / `PLAN_INPUT` / `STEP_OUTPUT` / …) remain valid when present. It does not
+create Execution, call MCP/LLM, or resolve Secrets.
 
 `POST .../publish` requires a fresh VALID report matching `content_hash` and rechecks
-stale dependencies before flipping `current_version_id`. Published versions are immutable.
+stale dependencies (including required Tool Bindings) before flipping
+`current_version_id`. Stale VALID evidence cannot bypass a failing recheck. Published
+versions are immutable.
 Logical Workflow ACTIVE/INACTIVE remains a separate PATCH on the Workflow resource.
 
 `POST .../executions` creates a durable `WORKFLOW_VERSION` Execution for the exact
