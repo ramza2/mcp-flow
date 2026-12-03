@@ -380,22 +380,29 @@ Figma에서 확정된 UI/UX 및 생성 코드는 Frontend에 반영한 후 실�
 
 ## 11. Development Status
 
-현재 단계:
+2026-12-03 기준 기능 개발 마무리 및 UX-05 최종 운영 인수검사를 완료했습니다.
 
-```text
-[■] Project initialization
-[ ] Requirements
-[ ] Functional specification
-[ ] System architecture
-[ ] Agent / MCP architecture
-[ ] Data model
-[ ] API design
-[ ] UI/UX design
-[ ] Development environment
-[ ] Core implementation
-[ ] Integration test
-[ ] Deployment
-```
+- 최종 기능 배포 기준: `0b6fe8d7357a3bfdb9933886dca465ba81fbf010` (PR #265, UX-05F2)
+- 운영 배포: Backend API / Frontend 교체, Health/Ready 정상, DB migration 없음
+- 기존 Worker 등 비대상 서비스 유지
+
+| 검증 범위 | 결과 |
+|---|---|
+| UX-05E 시각 Workflow 작성·검증·게시·실행 | PASS — 실제 순차 MCP Tool 2건, STEP_OUTPUT 전달 및 최종 결과 확인 |
+| UX-05E6 검사용 권한 정리 | PASS — 임시 직접 grant 3건 회수, 검사용 Workflow 비활성화, 실행 증거 보존 |
+| UX-05F1 관리자 Workflow 접근 권한 관리 | PASS |
+| UX-05F2 유효 실행 권한 및 실행 준비 안내 | PASS — 권한 허용/거부에 따른 수동 실행 제어, 조회 실패 시 fail-closed |
+| PR #265 최종 CI | [5/5 PASS](https://github.com/ramza2/mcp-flow/actions/runs/47057187907) |
+| 운영 권한 API 접근 로그 | 대상 GET 6건 모두 HTTP 200, 대상 4xx/5xx 0건 |
+
+**관측 제한:** 브라우저의 권한 다시 확인 클릭과 GET 접근 로그 간 직접 인과관계는
+로그 식별자 부재로 N/A입니다. 브라우저 화면 동작 및 자동화 회귀 검증과
+별도로 기록하며, N/A를 PASS로 바꾸지 않습니다.
+
+이번 인수검사는 기존 기능 평가와 별개인 최종 UX 기능 변경의 검증입니다.
+과제의 공식 성능목표 6개 달성 여부 및 제출 산출물은 기존 실제 측정 증거와
+승인 기획보고서를 대조하여 별도로 확정합니다.
+후속 작업은 운영 유지보수, WBS/제출자료 현행화이며, 별도 기능 변경은 독립 PR로 관리합니다.
 
 ---
 
