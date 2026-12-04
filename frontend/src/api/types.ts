@@ -437,6 +437,14 @@ export interface LLMProfileDto {
 
 export type LLMProfileListDto = PageDto<LLMProfileDto>;
 
+export interface EmbeddingProfileDto extends Omit<LLMProfileDto, 'parameters'> {
+  dimension: number;
+  distance_metric: string;
+  is_active_for_tools: boolean;
+}
+
+export type EmbeddingProfileListDto = PageDto<EmbeddingProfileDto>;
+
 /** External MCP Discovery — backend/app/schemas/external_discovery.py (docs/06 §19). */
 
 export interface ExternalMCPSourceDto {

@@ -1,0 +1,102 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter, Route, Routes } from 'react-router';
+import ModelProfiles from '../ModelProfiles';
+import ModelProfileDetail from '../ModelProfileDetail';
+
+const common = {
+  id: 'synthetic-llm', code: 'llm-test', name: 'Actual LLM', provider: 'OPENAI_COMPATIBLE',
+  model: 'local-chat-test', base_url: 'https://gateway.test/v1', credential_secret_id: null,
+  request_timeout_ms: null, status: null, created_at: '2026-12-01T00:00:00Z',
+  updated_at: '2026-12-01T00:00:00Z', lock_version: 1,
+};
+const llm = { ...common, parameters: null };
+const embedding = { ...common, id: 'synthetic-embedding', name: 'Actual Embedding',
+  model: 'local-embedding-test', dimension: 1024, distance_metric: 'cosine',
+  is_active_for_tools: true, credential_secret_id: 'secret-reference-not-for-display' };
+function json(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+}
+function page(items: unknown[]) {
+  return { items, page: 1, page_size: 20, total: items.length, has_next: false };
+}
+function renderAt(path: string) {
+  return render(<MemoryRouter initialEntries={[path]}><Routes>
+    <Route path="/admin/model-profiles" element={<ModelProfiles />} />
+    <Route path="/admin/model-profiles/:profileId" element={<ModelProfileDetail />} />
+  </Routes></MemoryRouter>);
+}
+const root = '/api/v1/model-profiles';
+function stub() {
+  const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    expect(init?.method).toBe('GET');
+    const path = url.split('?')[0];
+    if (path === root + '/llm') return json(page([llm]));
+    if (path === root + '/embeddings') return json(page([embedding]));
+    if (path === root + '/llm/' + llm.id) return json(llm);
+    if (path === root + '/embeddings/' + embedding.id) return json(embedding);
+    return json({ error: { code: 'NOT_FOUND', message: 'missing' } }, 404);
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  return fetchMock;
+}
+
+describe('Live model profile read-only UI', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('shows exact API rows in both tabs and opens the matching detail without mutation', async () => {
+    const fetchMock = stub();
+    renderAt('/admin/model-profiles');
+    expect(await screen.findByRole('link', { name: llm.name })).toBeInTheDocument();
+    expect(screen.getByText(llm.model)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Embedding Profiles' }));
+    expect(await screen.findByRole('link', { name: embedding.name })).toBeInTheDocument();
+    expect(screen.queryByText(llm.name)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('link', { name: embedding.name }));
+    expect(await screen.findByRole('heading', { name: embedding.name })).toBeInTheDocument();
+    expect(screen.getByText('1024')).toBeInTheDocument();
+    expect(screen.queryByText(embedding.credential_secret_id)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '연결 테스트' })).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.map(c => c[0].split('?')[0])).toEqual([
+      root + '/llm', root + '/embeddings', root + '/embeddings/' + embedding.id,
+    ]);
+  });
+
+  it('supports an existing untyped embedding detail URL using only NOT_FOUND fallback', async () => {
+    const fetchMock = stub();
+    renderAt('/admin/model-profiles/' + embedding.id);
+    expect(await screen.findByRole('heading', { name: embedding.name })).toBeInTheDocument();
+    expect(fetchMock.mock.calls.map(c => c[0])).toEqual([
+      root + '/llm/' + embedding.id, root + '/embeddings/' + embedding.id,
+    ]);
+  });
+
+  it('never substitutes a different profile for a missing ID', async () => {
+    stub();
+    renderAt('/admin/model-profiles/missing?type=llm');
+    expect(await screen.findByText('모델 프로필을 찾을 수 없습니다.')).toBeInTheDocument();
+    expect(screen.queryByText(llm.name)).not.toBeInTheDocument();
+  });
+
+  it('does not fallback after forbidden detail', async () => {
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(json({ error: { code: 'FORBIDDEN', message: 'denied' } }, 403)));
+    vi.stubGlobal('fetch', fetchMock);
+    renderAt('/admin/model-profiles/denied');
+    expect(await screen.findByText('접근 권한이 없습니다')).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('distinguishes load failure from empty result and retries', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(json({ error: { code: 'HTTP', message: 'failed' } }, 500))
+      .mockResolvedValueOnce(json(page([])));
+    vi.stubGlobal('fetch', fetchMock);
+    renderAt('/admin/model-profiles');
+    expect(await screen.findByText('데이터를 불러오지 못했습니다')).toBeInTheDocument();
+    expect(screen.queryByText('등록된 모델 프로필이 없습니다.')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '다시 시도' }));
+    expect(await screen.findByText('등록된 모델 프로필이 없습니다.')).toBeInTheDocument();
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+  });
+});

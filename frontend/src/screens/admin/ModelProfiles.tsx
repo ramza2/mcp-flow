@@ -1,70 +1,90 @@
-import { useNavigate } from 'react-router';
-import { Plus } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import { Link, useSearchParams } from 'react-router';
 import PageHeader from '../../components/ui/PageHeader';
-import DataTable, { Column } from '../../components/ui/DataTable';
-import StatusBadge from '../../components/ui/StatusBadge';
-import Button from '../../components/ui/Button';
-import { mockModelProfiles } from '../../data/mock';
+import DataTable, { type Column } from '../../components/ui/DataTable';
+import Pagination from '../../components/ui/Pagination';
+import { ErrorState, InlineAlert, LoadingSkeleton, PermissionDenied } from '../../components/ui/EmptyState';
 import { TabBar } from '../../components/ui/Tabs';
+import { listLLMProfiles, listEmbeddingProfiles } from '../../api/modelProfiles';
+import { isApiError } from '../../api/client';
+import type { LLMProfileDto, EmbeddingProfileDto, PageDto } from '../../api/types';
+
+type Kind = 'llm' | 'embedding';
+type Profile = LLMProfileDto | EmbeddingProfileDto;
+type Result = PageDto<Profile>;
+const PAGE_SIZE = 20;
+
+function ProfileList({ kind }: { kind: Kind }) {
+  const [page, setPage] = useState(1);
+  return <ProfilePage key={page} kind={kind} page={page} onPageChange={setPage} />;
+}
+
+function ProfilePage({ kind, page, onPageChange }: {
+  kind: Kind; page: number; onPageChange: (page: number) => void;
+}) {
+  const [result, setResult] = useState<Result | null>(null);
+  const [error, setError] = useState<number | null>(null);
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    setResult(null);
+    setError(null);
+    const load = kind === 'llm' ? listLLMProfiles : listEmbeddingProfiles;
+    void load({ page, page_size: PAGE_SIZE, signal: controller.signal })
+      .then(data => { if (!controller.signal.aborted) setResult(data); })
+      .catch(err => {
+        if (!controller.signal.aborted) setError(isApiError(err) ? err.status : 0);
+      });
+    return () => controller.abort();
+  }, [kind, page, retry]);
+
+  const columns: Column<Profile>[] = [
+    { key: 'name', label: '이름', render: r => (
+      <Link className="font-medium text-indigo-600 hover:underline"
+        to={`/admin/model-profiles/${encodeURIComponent(r.id)}?type=${kind}`}>{r.name}</Link>
+    ) },
+    { key: 'provider', label: 'Provider' },
+    { key: 'model', label: '모델' },
+    { key: 'base_url', label: 'Base URL' },
+    { key: 'credential_secret_id', label: 'Profile Secret 참조', render: r => r.credential_secret_id ? '설정됨' : '없음' },
+    { key: 'status', label: '등록 상태', render: r => r.status ?? '미지정' },
+    { key: 'updated_at', label: '수정일', render: r => new Date(r.updated_at).toLocaleString('ko-KR') },
+  ];
+  if (kind === 'embedding') {
+    columns.push(
+      { key: 'dimension', label: '차원', render: r => 'dimension' in r ? r.dimension : '—' },
+      { key: 'distance_metric', label: '거리 척도' },
+      { key: 'is_active_for_tools', label: 'Tool 검색', render: r =>
+        'is_active_for_tools' in r && r.is_active_for_tools ? '활성' : '비활성' },
+    );
+  }
+
+  if (error === 403) return <PermissionDenied />;
+  if (error !== null) return <ErrorState message="모델 프로필 목록을 불러오지 못했습니다."
+    onRetry={() => { setError(null); setRetry(n => n + 1); }} />;
+  if (!result) return <div role="status" aria-label="모델 프로필 조회 중"><LoadingSkeleton /></div>;
+  return (
+    <>
+      <DataTable columns={columns} data={result.items} rowKey={r => r.id}
+        emptyMessage="등록된 모델 프로필이 없습니다." />
+      <Pagination page={result.page} pageSize={result.page_size} total={result.total}
+        hasNext={result.has_next} onPageChange={onPageChange} />
+    </>
+  );
+}
 
 export default function ModelProfiles() {
-  const navigate = useNavigate();
-  const [tab, setTab] = useState('llm');
-
-  const llmProfiles = mockModelProfiles.filter(p => p.type === 'LLM');
-  const embeddingProfiles = mockModelProfiles.filter(p => p.type === 'Embedding');
-
-  const llmCols: Column<typeof mockModelProfiles[0]>[] = [
-    { key: 'name', label: 'Name', render: r => <span className="font-medium text-slate-800">{r.name}</span> },
-    { key: 'provider', label: 'Provider', render: r => <span className="text-sm text-slate-600">{r.provider}</span> },
-    { key: 'model', label: 'Model', render: r => <span className="font-mono text-xs text-slate-500">{r.model}</span> },
-    { key: 'status', label: '상태', render: r => <StatusBadge status={r.status} size="sm" /> },
-    { key: 'baseUrl', label: 'Base URL', render: r => <span className="font-mono text-xs text-slate-400">{r.baseUrl}</span> },
-    { key: 'secret', label: 'Secret', render: r => <span className="text-xs text-slate-400">{r.secret} ••••••••</span> },
-    { key: 'updatedAt', label: '수정일', render: r => <span className="text-xs text-slate-400">{r.updatedAt}</span> },
-  ];
-
+  const [params, setParams] = useSearchParams();
+  const kind: Kind = params.get('type') === 'embedding' ? 'embedding' : 'llm';
   return (
     <div>
-      <PageHeader
-        title="Model Profiles"
-        description="LLM 및 Embedding Model Profile을 관리합니다."
-        actions={<Button icon={<Plus size={14} />}>새 Profile</Button>}
-        tabs={
-          <TabBar
-            tabs={[{ id: 'llm', label: 'LLM Profiles' }, { id: 'embedding', label: 'Embedding Profiles' }]}
-            activeTab={tab}
-            onChange={setTab}
-          />
-        }
-      />
-      <div className="p-6">
+      <PageHeader title="모델 설정" description="실제 등록된 LLM 및 Embedding 프로필을 조회합니다."
+        tabs={<TabBar tabs={[{ id: 'llm', label: 'LLM Profiles' }, { id: 'embedding', label: 'Embedding Profiles' }]}
+          activeTab={kind} onChange={id => setParams({ type: id })} />} />
+      <div className="p-6 space-y-4">
+        <InlineAlert type="info" message="현재 조회 전용입니다. 등록·수정·활성화 및 연결 테스트는 제공하지 않습니다. Profile Secret 참조 여부는 Gateway 환경변수 인증 설정이나 연결 성공을 의미하지 않습니다." />
         <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-          {tab === 'llm' && (
-            <DataTable
-              columns={llmCols}
-              data={llmProfiles}
-              rowKey={r => r.id}
-              onRowClick={r => navigate(`/admin/model-profiles/${r.id}`)}
-            />
-          )}
-          {tab === 'embedding' && (
-            <DataTable
-              columns={[
-                ...llmCols.slice(0, 5),
-                { key: 'dimension', label: 'Dimension', render: r => <span className="font-mono text-xs text-slate-500">{(r as Record<string, unknown>).dimension as number}</span> },
-                { key: 'activeForToolSearch', label: 'Tool Search', render: r => (
-                  <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${(r as Record<string, unknown>).activeForToolSearch ? 'bg-green-50 text-green-700' : 'bg-slate-100 text-slate-500'}`}>
-                    {(r as Record<string, unknown>).activeForToolSearch ? '활성' : '비활성'}
-                  </span>
-                )},
-              ]}
-              data={embeddingProfiles}
-              rowKey={r => r.id}
-              onRowClick={r => navigate(`/admin/model-profiles/${r.id}`)}
-            />
-          )}
+          <ProfileList key={kind} kind={kind} />
         </div>
       </div>
     </div>
