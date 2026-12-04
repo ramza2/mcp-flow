@@ -424,3 +424,92 @@ async def test_pg_login_rehash_does_not_overwrite_password_reset(
         else:
             # Login won entirely before reset; reset must have conflicted.
             assert verify_password(OLD_PASSWORD, row.password_hash or "")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_pg_login_identity_map_refreshes_after_concurrent_reset(
+    integration_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deterministic race: lookup stale hash → reset commits → FOR UPDATE refreshes.
+
+    Forces order with asyncio.Event so the login Session holds the pre-reset
+    User in its identity map when the concurrent reset commits. ``populate_existing``
+    on ``lock_for_update`` must reload the new hash so old-password auth fails
+    and no lasting Session is created.
+    """
+    settings = get_settings()
+    lookup_done = asyncio.Event()
+    reset_committed = asyncio.Event()
+
+    original_lock = UserRepository.lock_for_update
+
+    async def gated_lock(
+        self: UserRepository, user_id: uuid.UUID
+    ) -> User | None:
+        # Gate only the login path: get_by_username already placed the User in
+        # this Session's identity map. Reset locks a cold Session and must not wait.
+        already_loaded = any(
+            isinstance(obj, User) and getattr(obj, "id", None) == user_id
+            for obj in list(self._session.identity_map.values())
+        )
+        if already_loaded:
+            lookup_done.set()
+            await reset_committed.wait()
+        return await original_lock(self, user_id)
+
+    monkeypatch.setattr(UserRepository, "lock_for_update", gated_lock)
+
+    async with integration_session_factory() as setup:
+        actor_id = await _seed_admin(setup)
+        target = await UserService(setup).create(
+            UserCreate(
+                username=f"idmap_{uuid.uuid4().hex[:8]}",
+                display_name="IdMap",
+                email=f"idmap_{uuid.uuid4().hex[:8]}@example.com",
+                status=UserStatus.ACTIVE,
+                password=OLD_PASSWORD,
+            ),
+            actor_id=actor_id,
+        )
+        await setup.commit()
+        target_id = target.id
+        username = target.username
+        lock_version = int(target.lock_version)
+
+    async def login_side() -> str:
+        async with integration_session_factory() as session:
+            try:
+                await AuthenticationService(session, settings).login(
+                    username=username, password=OLD_PASSWORD
+                )
+                return "login"
+            except AppError as exc:
+                return exc.code
+
+    async def reset_side() -> str:
+        await lookup_done.wait()
+        async with integration_session_factory() as session:
+            try:
+                await UserService(session).reset_password(
+                    target_id,
+                    password=NEW_PASSWORD,
+                    actor_id=actor_id,
+                    expected_lock_version=lock_version,
+                )
+                reset_committed.set()
+                return "reset"
+            except AppError as exc:
+                reset_committed.set()
+                return exc.code
+
+    results = await asyncio.gather(login_side(), reset_side())
+    assert results == ["AUTH_INVALID_CREDENTIALS", "reset"]
+
+    async with integration_session_factory() as session:
+        row = await UserRepository(session).get(target_id)
+        assert row is not None
+        assert verify_password(NEW_PASSWORD, row.password_hash or "")
+        assert not verify_password(OLD_PASSWORD, row.password_hash or "")
+        assert await SessionRepository(session).count_active_for_user(target_id) == 0

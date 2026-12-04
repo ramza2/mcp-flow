@@ -59,9 +59,13 @@ class UserRepository:
         return int((await self._session.execute(stmt)).scalar_one()) > 0
 
     async def lock_for_update(self, user_id: uuid.UUID) -> User | None:
-        result = await self._session.execute(
-            self._live().where(User.id == user_id).with_for_update()
+        stmt = (
+            self._live()
+            .where(User.id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
+        result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
 
     async def soft_delete(
