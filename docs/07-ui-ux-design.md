@@ -851,6 +851,8 @@ Tool Policy와 Workflow Approval Step에서 기존 Policy를 선택한다.
 
 Secret 원문은 표시하지 않는다.
 
+OPS-MODEL-01A: 목록/상세 화면은 기존 실제 GET LLM·Embedding API로 조회한다. 탭별 페이지네이션, 로딩/빈 결과/권한 오류/재시도, 정확한 UUID 상세 조회를 제공하며 Mock 대체 표시를 금지한다. Profile Secret 참조는 존재 여부만 표시하고 Gateway 환경변수 인증이나 연결 성공으로 해석하지 않는다. 이번 단계는 조회 전용이며 등록·수정·활성화 및 연결 테스트 UI는 후속 구현 대상이다. 시간 지연 기반 가짜 연결 성공은 제거한다. 기존 ADMIN 라우트/권한과 Agent 편집의 GET 계약은 유지한다.
+
 ---
 
 # 22. External Discovery / Factory UX

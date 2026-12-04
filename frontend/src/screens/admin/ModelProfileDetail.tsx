@@ -1,77 +1,89 @@
-import { useState } from 'react';
-import { useNavigate, useParams } from 'react-router';
-import { ArrowLeft, RefreshCw, Check } from 'lucide-react';
-import StatusBadge from '../../components/ui/StatusBadge';
-import Button from '../../components/ui/Button';
-import { mockModelProfiles } from '../../data/mock';
+import { useEffect, useState } from 'react';
+import { useParams, useSearchParams } from 'react-router';
+import PageHeader from '../../components/ui/PageHeader';
+import { EmptyState, ErrorState, InlineAlert, LoadingSkeleton, PermissionDenied } from '../../components/ui/EmptyState';
+import { getLLMProfile, getEmbeddingProfile } from '../../api/modelProfiles';
+import { isApiError } from '../../api/client';
+import type { LLMProfileDto, EmbeddingProfileDto } from '../../api/types';
+
+type Profile = LLMProfileDto | EmbeddingProfileDto;
+
+async function readProfile(id: string, type: string | null, signal: AbortSignal): Promise<Profile> {
+  if (type === 'embedding') return getEmbeddingProfile(id, signal);
+  if (type === 'llm') return getLLMProfile(id, signal);
+  // Preserve the existing untyped detail URL; only a genuine missing LLM
+  // permits lookup in the embedding registry. Never substitute another ID.
+  try {
+    return await getLLMProfile(id, signal);
+  } catch (error) {
+    if (signal.aborted || !isApiError(error) || error.status !== 404 || error.code !== 'NOT_FOUND') throw error;
+    return getEmbeddingProfile(id, signal);
+  }
+}
+
+function ProfileDetail({ id, type }: { id: string; type: string | null }) {
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [error, setError] = useState<number | null>(null);
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    setProfile(null);
+    setError(null);
+    void readProfile(id, type, controller.signal)
+      .then(data => { if (!controller.signal.aborted) setProfile(data); })
+      .catch(err => {
+        if (!controller.signal.aborted) setError(isApiError(err) ? err.status : 0);
+      });
+    return () => controller.abort();
+  }, [id, type, retry]);
+
+  const kind = profile ? ('dimension' in profile ? 'embedding' : 'llm') : type;
+  return (
+    <div>
+      <PageHeader title={profile?.name ?? '모델 프로필 상세'}
+        breadcrumbs={[{ label: '모델 설정', to: `/admin/model-profiles?type=${kind === 'embedding' ? 'embedding' : 'llm'}` },
+          { label: '상세' }]} />
+      <div className="p-6 space-y-4">
+        {error === 403 ? <PermissionDenied /> :
+          error === 404 ? <EmptyState title="모델 프로필을 찾을 수 없습니다." /> :
+          error !== null ? <ErrorState message="모델 프로필을 불러오지 못했습니다."
+            onRetry={() => { setError(null); setRetry(n => n + 1); }} /> :
+          !profile ? <div role="status" aria-label="모델 프로필 조회 중"><LoadingSkeleton /></div> :
+          <>
+            <InlineAlert type="info" message="조회 전용입니다. 실제 연결 테스트를 수행하지 않았으며 연결 성공 여부는 확인되지 않았습니다." />
+            <dl className="bg-white rounded-xl border border-slate-200 p-4 space-y-3 text-sm break-all">
+              <Row label="유형">{kind === 'embedding' ? 'Embedding' : 'LLM'}</Row>
+              <Row label="ID">{profile.id}</Row>
+              <Row label="코드">{profile.code}</Row>
+              <Row label="Provider">{profile.provider}</Row>
+              <Row label="모델">{profile.model}</Row>
+              <Row label="Base URL">{profile.base_url}</Row>
+              <Row label="Profile Secret 참조">{profile.credential_secret_id ? '설정됨' : '없음'}</Row>
+              <Row label="등록 상태">{profile.status ?? '미지정'}</Row>
+              <Row label="요청 제한 시간">{profile.request_timeout_ms == null ? '런타임 기본값' : `${profile.request_timeout_ms} ms`}</Row>
+              {'dimension' in profile && <>
+                <Row label="차원">{profile.dimension}</Row>
+                <Row label="거리 척도">{profile.distance_metric}</Row>
+                <Row label="Tool 검색">{profile.is_active_for_tools ? '활성' : '비활성'}</Row>
+              </>}
+              <Row label="수정일">{new Date(profile.updated_at).toLocaleString('ko-KR')}</Row>
+              <Row label="버전">{profile.lock_version}</Row>
+            </dl>
+          </>}
+      </div>
+    </div>
+  );
+}
+
+function Row({ label, children }: { label: string; children: React.ReactNode }) {
+  return <div className="flex items-start gap-4"><dt className="text-slate-500 w-36 shrink-0">{label}</dt>
+    <dd className="text-slate-700">{children}</dd></div>;
+}
 
 export default function ModelProfileDetail() {
   const { profileId } = useParams();
-  const navigate = useNavigate();
-  const [testing, setTesting] = useState(false);
-  const [testOk, setTestOk] = useState(false);
-  const profile = mockModelProfiles.find(p => p.id === profileId) ?? mockModelProfiles[0];
-
-  const runTest = async () => {
-    setTesting(true);
-    await delay(1500);
-    setTesting(false);
-    setTestOk(true);
-  };
-
-  return (
-    <div>
-      <div className="bg-white border-b border-slate-200 px-6 py-4">
-        <button onClick={() => navigate('/admin/model-profiles')} className="flex items-center gap-1.5 text-sm text-slate-500 hover:text-slate-700 mb-3">
-          <ArrowLeft size={14} /> Model Profiles
-        </button>
-        <div className="flex items-start justify-between">
-          <div>
-            <h1 className="text-lg font-semibold text-slate-900">{profile.name}</h1>
-            <div className="flex items-center gap-3 mt-1">
-              <StatusBadge status={profile.status} />
-              <span className="text-xs text-slate-400">{profile.provider} · {profile.type}</span>
-            </div>
-          </div>
-          <Button variant="outline" size="sm">편집</Button>
-        </div>
-      </div>
-
-      <div className="p-6 max-w-xl space-y-4">
-        <div className="bg-white rounded-xl border border-slate-200 p-4 space-y-3 text-sm">
-          <Row label="Provider">{profile.provider}</Row>
-          <Row label="Model" mono>{profile.model}</Row>
-          <Row label="Base URL" mono>{profile.baseUrl}</Row>
-          <Row label="Secret">설정됨 ••••••••••••</Row>
-          <Row label="수정일">{profile.updatedAt}</Row>
-        </div>
-
-        <div className="bg-white rounded-xl border border-slate-200 p-4">
-          <h3 className="text-sm font-semibold text-slate-800 mb-3">연결 테스트</h3>
-          <div className="flex items-center gap-3">
-            <Button variant="secondary" size="sm" loading={testing} icon={<RefreshCw size={12} />} onClick={runTest}>
-              연결 테스트
-            </Button>
-            {testOk && (
-              <div className="flex items-center gap-1.5 text-sm text-green-600">
-                <Check size={13} /> 연결 성공
-              </div>
-            )}
-          </div>
-          <p className="text-xs text-slate-400 mt-2">Secret 원문은 표시되지 않습니다.</p>
-        </div>
-      </div>
-    </div>
-  );
+  const [params] = useSearchParams();
+  const type = params.get('type');
+  if (!profileId) return <EmptyState title="모델 프로필을 찾을 수 없습니다." />;
+  return <ProfileDetail key={`${profileId}:${type ?? ''}`} id={profileId} type={type} />;
 }
-
-function Row({ label, children, mono }: { label: string; children: React.ReactNode; mono?: boolean }) {
-  return (
-    <div className="flex items-center gap-4">
-      <span className="text-slate-400 w-24 shrink-0 text-xs">{label}</span>
-      <span className={`text-slate-700 ${mono ? 'font-mono text-xs' : ''}`}>{children}</span>
-    </div>
-  );
-}
-
-function delay(ms: number) { return new Promise(r => setTimeout(r, ms)); }
