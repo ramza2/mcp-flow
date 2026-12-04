@@ -85,6 +85,7 @@ services:
       MCPFLOW_ENVIRONMENT: ${MCPFLOW_ENVIRONMENT:-development}
       # Optional system identifier for ModelOps Gateway; unset/blank sends no header.
       MODELOPS_CLIENT_KEY: ${MODELOPS_CLIENT_KEY:-}
+      MODELOPS_API_KEY: ${MODELOPS_API_KEY:-}
       MCPFLOW_DEBUG: ${MCPFLOW_DEBUG:-false}
       MCPFLOW_LOG_LEVEL: ${MCPFLOW_LOG_LEVEL:-INFO}
       MCPFLOW_DOCS_ENABLED: ${MCPFLOW_DOCS_ENABLED:-true}
@@ -145,6 +146,7 @@ services:
       MCPFLOW_ENVIRONMENT: ${MCPFLOW_ENVIRONMENT:-development}
       # Optional system identifier for ModelOps Gateway; unset/blank sends no header.
       MODELOPS_CLIENT_KEY: ${MODELOPS_CLIENT_KEY:-}
+      MODELOPS_API_KEY: ${MODELOPS_API_KEY:-}
       MCPFLOW_LOG_LEVEL: ${MCPFLOW_LOG_LEVEL:-INFO}
       MCPFLOW_DB_HOST: postgres
       MCPFLOW_DB_PORT: "5432"
@@ -377,6 +379,7 @@ services:
     environment:
       MCPFLOW_ENVIRONMENT: ${MCPFLOW_ENVIRONMENT:-development}
       MODELOPS_CLIENT_KEY: ${MODELOPS_CLIENT_KEY:-}
+      MODELOPS_API_KEY: ${MODELOPS_API_KEY:-}
       MCPFLOW_LOG_LEVEL: ${MCPFLOW_LOG_LEVEL:-INFO}
       MCPFLOW_DB_HOST: postgres
       MCPFLOW_DB_PORT: "5432"

@@ -41,6 +41,23 @@ _MODELOPS_GATEWAY_HOST = "modelops-gateway.openlink.kr"
 _CLIENT_KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
+def _is_modelops_origin(url: str) -> bool:
+    """Match only the configured HTTPS Gateway, without ambiguous URL syntax."""
+    try:
+        target = urlsplit(url)
+        return (
+            target.scheme == "https"
+            and target.netloc.lower() in {
+                _MODELOPS_GATEWAY_HOST, f"{_MODELOPS_GATEWAY_HOST}:443"
+            }
+            and not target.query
+            and not target.fragment
+            and not any(ord(c) <= 32 or ord(c) == 127 or c == "\\" for c in url)
+        )
+    except ValueError:
+        return False
+
+
 @dataclass(frozen=True, slots=True)
 class ConnectionProbeResult:
     success: bool
@@ -84,25 +101,46 @@ class OpenAICompatibleAdapter:
             self._http = None
 
     def _auth_headers(
-        self, bearer_token: str | None, *, base_url: str
+        self, bearer_token: str | None, *, base_url: str, request_url: str
     ) -> dict[str, str]:
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
         }
+        trusted = _is_modelops_origin(base_url) and _is_modelops_origin(request_url)
+        gateway_key = os.getenv("MODELOPS_API_KEY", "").strip()
+
+        # Profile credentials are still resolved by ModelProviderClient first.
+        # Never use a process credential to bypass an unavailable Secret reference.
+        if gateway_key:
+            if trusted:
+                if gateway_key == "change-me" or not all(
+                    33 <= ord(c) <= 126 for c in gateway_key
+                ):
+                    raise ModelProviderError(
+                        error_code=AUTH,
+                        message="Invalid ModelOps Gateway credential configuration.",
+                        retryable=False,
+                    )
+                if bearer_token and bearer_token != gateway_key:
+                    raise ModelProviderError(
+                        error_code=AUTH,
+                        message="Conflicting ModelOps Gateway credentials.",
+                        retryable=False,
+                    )
+                bearer_token = gateway_key
+            elif bearer_token and bearer_token.strip() == gateway_key:
+                raise ModelProviderError(
+                    error_code=AUTH,
+                    message="ModelOps Gateway credential cannot be used at this origin.",
+                    retryable=False,
+                )
+
         if bearer_token:
             headers["Authorization"] = f"Bearer {bearer_token}"
 
-        # MCPFlow uses this adapter for arbitrary OpenAI-compatible providers.
-        # Never forward its ModelOps project identifier to third-party hosts.
-        target = urlsplit(base_url.strip())
-        if (
-            target.scheme.lower() == "https"
-            and target.hostname == _MODELOPS_GATEWAY_HOST
-            and target.port in (None, 443)
-            and target.username is None
-            and target.password is None
-        ):
+        # Never forward the optional project identifier to third-party hosts.
+        if trusted:
             client_key = os.getenv("MODELOPS_CLIENT_KEY", "")
             if client_key.strip():
                 if not _CLIENT_KEY_PATTERN.fullmatch(client_key):
@@ -174,28 +212,34 @@ class OpenAICompatibleAdapter:
         # Never log Authorization headers or response bodies/vectors.
         logger.info("Model provider request method=%s", method)
         try:
-            response = await client.request(
+            request = client.build_request(
                 method,
                 url,
                 headers=headers,
                 json=json_body,
                 timeout=timeout,
             )
+            # An injected client is a transport, not a credential authority.
+            # Do not inherit default auth/identity headers when omitted above.
+            for name in ("Authorization", "X-AI-Client"):
+                if name not in headers:
+                    request.headers.pop(name, None)
+            response = await client.send(request, auth=None, follow_redirects=False)
         except Exception as exc:
-            raise self._map_transport_error(exc) from exc
-        if response.status_code >= 400:
+            raise self._map_transport_error(exc) from None
+        if not 200 <= response.status_code < 300:
             raise self._map_http_status(response.status_code)
         return response
 
     def _parse_json(self, response: httpx.Response) -> Any:
         try:
             return response.json()
-        except ValueError as exc:
+        except ValueError:
             raise ModelProviderError(
                 error_code=PROTOCOL,
                 message="Model provider returned non-JSON response.",
                 retryable=False,
-            ) from exc
+            ) from None
 
     async def test_llm(
         self,
@@ -209,7 +253,7 @@ class OpenAICompatibleAdapter:
         api_root = normalize_openai_compatible_root(base_url)
         url = join_api_path(api_root, "models")
         try:
-            headers = self._auth_headers(bearer_token, base_url=base_url)
+            headers = self._auth_headers(bearer_token, base_url=base_url, request_url=url)
             response = await self._request(
                 method="GET",
                 url=url,
@@ -273,7 +317,7 @@ class OpenAICompatibleAdapter:
 
         api_root = normalize_openai_compatible_root(base_url)
         url = join_api_path(api_root, "embeddings")
-        headers = self._auth_headers(bearer_token, base_url=base_url)
+        headers = self._auth_headers(bearer_token, base_url=base_url, request_url=url)
         body = {"model": model, "input": inputs}
         response = await self._request(
             method="POST",
@@ -414,7 +458,7 @@ class OpenAICompatibleAdapter:
         url = join_api_path(api_root, "embeddings")
         body = {"model": model, "input": _EMBEDDING_PROBE_INPUT}
         try:
-            headers = self._auth_headers(bearer_token, base_url=base_url)
+            headers = self._auth_headers(bearer_token, base_url=base_url, request_url=url)
             response = await self._request(
                 method="POST",
                 url=url,
@@ -547,12 +591,12 @@ class OpenAICompatibleAdapter:
             json_content = json_content[closing + len("</think>") :].lstrip()
         try:
             parsed = json.loads(json_content)
-        except ValueError as exc:
+        except ValueError:
             raise ModelProviderError(
                 error_code=PROTOCOL,
                 message="Chat completion content is not valid JSON.",
                 retryable=False,
-            ) from exc
+            ) from None
         if not isinstance(parsed, dict):
             raise ModelProviderError(
                 error_code=PROTOCOL,
@@ -606,7 +650,7 @@ class OpenAICompatibleAdapter:
 
         api_root = normalize_openai_compatible_root(base_url)
         url = join_api_path(api_root, "chat/completions")
-        headers = self._auth_headers(bearer_token, base_url=base_url)
+        headers = self._auth_headers(bearer_token, base_url=base_url, request_url=url)
         body = self._merge_chat_parameters(
             model=model, messages=messages, parameters=parameters
         )
