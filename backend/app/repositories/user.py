@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import Select, func, or_, select, update
@@ -52,11 +52,50 @@ class UserRepository:
         )
         return result.scalar_one_or_none()
 
+    async def username_taken(self, username: str, *, exclude_id: uuid.UUID | None = None) -> bool:
+        """True when username is used by any row, including soft-deleted users."""
+        stmt = select(func.count()).select_from(User).where(User.username == username)
+        if exclude_id is not None:
+            stmt = stmt.where(User.id != exclude_id)
+        return int((await self._session.execute(stmt)).scalar_one()) > 0
+
+    async def email_taken(self, email: str, *, exclude_id: uuid.UUID | None = None) -> bool:
+        """True when email is used by any row, including soft-deleted users."""
+        stmt = select(func.count()).select_from(User).where(User.email == email)
+        if exclude_id is not None:
+            stmt = stmt.where(User.id != exclude_id)
+        return int((await self._session.execute(stmt)).scalar_one()) > 0
+
     async def lock_for_update(self, user_id: uuid.UUID) -> User | None:
         result = await self._session.execute(
             self._live().where(User.id == user_id).with_for_update()
         )
         return result.scalar_one_or_none()
+
+    async def soft_delete(
+        self,
+        user: User,
+        *,
+        deleted_by: uuid.UUID | None = None,
+        expected_lock_version: int | None = None,
+    ) -> User | None:
+        """Soft-delete a live user; returns None when lock_version CAS fails."""
+        values: dict[str, Any] = {
+            "deleted_at": datetime.now(UTC),
+            "lock_version": User.lock_version + 1,
+            "updated_at": func.now(),
+        }
+        if deleted_by is not None:
+            values["updated_by"] = deleted_by
+        conditions = [User.id == user.id, User.deleted_at.is_(None)]
+        if expected_lock_version is not None:
+            conditions.append(User.lock_version == expected_lock_version)
+        stmt = update(User).where(*conditions).values(**values).returning(User)
+        row = (await self._session.execute(stmt)).scalar_one_or_none()
+        if row is None:
+            return None
+        await self._session.refresh(row)
+        return row
 
     async def list(
         self,

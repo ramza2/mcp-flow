@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import Select, and_, func, or_, select
+from sqlalchemy import Select, and_, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.auth import ResourceGrant, Role, UserRole
@@ -114,6 +114,14 @@ class ResourceGrantRepository:
     async def delete(self, grant: ResourceGrant) -> None:
         await self._session.delete(grant)
         await self._session.flush()
+
+    async def delete_all_for_user(self, user_id: uuid.UUID) -> int:
+        """Remove direct User ResourceGrants only (role grants untouched)."""
+        result = await self._session.execute(
+            delete(ResourceGrant).where(ResourceGrant.user_id == user_id)
+        )
+        await self._session.flush()
+        return int(result.rowcount or 0)
 
     async def has_effective_grant(
         self,

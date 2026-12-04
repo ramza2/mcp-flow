@@ -70,6 +70,15 @@ export async function listAllPages<T>(path: string, signal?: AbortSignal): Promi
 export const listUsers = (options: PageOptions = {}) => listPage<AdminUser>('/users', options);
 export const getUser = (id: string, signal?: AbortSignal) =>
   apiRequest<AdminUser>(`/users/${id}`, { signal });
+
+/** Soft-delete user. Requires If-Match lock_version (docs/06 OPS-USER-01). */
+export function deleteUser(id: string, lockVersion: number) {
+  return apiRequest<void>(`/users/${id}`, {
+    method: 'DELETE',
+    headers: { 'If-Match': String(lockVersion) },
+  });
+}
+
 export const listUserRoles = (id: string, signal?: AbortSignal) =>
   apiRequest<AdminRole[]>(`/users/${id}/roles`, { signal });
 export const listRoles = (signal?: AbortSignal) =>

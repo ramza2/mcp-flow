@@ -165,7 +165,15 @@ status(ACTIVE/INACTIVE/LOCKED)
 password_hash
 last_login_at
 created_at, updated_at, lock_version
+deleted_at (soft delete; Mutable Resource)
 ```
+
+User soft delete (OPS-USER-01):
+
+- `deleted_at`만 설정한다. hard delete / cascade로 Execution·Approval·Audit 이력을 지우지 않는다.
+- soft-deleted `username` / `email`은 재사용할 수 없다(행 보존 + 등록/수정 시 전체 행 검사).
+- 삭제 TX에서 해당 User의 활성 Session을 폐기하고, `user_roles`와 직접 `resource_grants`만 회수한다.
+- 소유 Agent/Workflow, Schedule, 진행 중 Execution 등 운영 의존성이 있으면 삭제하지 않는다.
 
 `resource_grants`:
 

@@ -711,13 +711,14 @@ Dataset은 평가 전 FROZEN하고 실행 중 정답을 변경하지 않는다.
 - Outbox 원자성
 - FTS/pgvector Tool retrieval
 - RBAC 목록 query
+- OPS-USER-01 User soft-delete: If-Match, self-delete / last ACTIVE ADMIN / dependency 409, session·role·direct grant cleanup same TX, username/email reuse blocked, history preserved (`user.delete` audit)
 - pagination/filter/sort
 - Schedule occurrence uniqueness
 - Audit append-only 권한
 - Audit integrity_hash verify + secret sanitizer
 - Audit cursor pagination (no duplicate/missing across pages)
 - Audit transaction atomicity (success mutation + AuditEvent same TX)
-- Audit initial actions: auth.login/logout, execution.create/cancel, approval.decision, schedule.trigger
+- Audit initial actions: auth.login/logout, execution.create/cancel, approval.decision, schedule.trigger, user.delete
 
 SQLite를 PostgreSQL Integration 대체로 사용하지 않는다.
 

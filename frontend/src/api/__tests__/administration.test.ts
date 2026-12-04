@@ -3,6 +3,7 @@ import { setCachedCsrfTokenForTests } from '../csrf';
 import {
   createResourceGrant,
   deleteResourceGrant,
+  deleteUser,
   listPermissions,
   listResourceGrants,
   replaceRolePermissions,
@@ -78,5 +79,16 @@ describe('admin permission + exact ResourceGrant API', () => {
     vi.stubGlobal('fetch', fetchMock);
     await listResourceGrants('role', 'role-a');
     expect(String(fetchMock.mock.calls[0][0])).toContain('/api/v1/roles/role-a/resource-grants?page=1&page_size=100');
+  });
+
+  it('soft-deletes a user with If-Match lock_version', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(response(null, 204));
+    vi.stubGlobal('fetch', fetchMock);
+    await deleteUser('user-a', 7);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/users/user-a');
+    expect(fetchMock.mock.calls[0][1]).toEqual(expect.objectContaining({
+      method: 'DELETE',
+      headers: expect.objectContaining({ 'If-Match': '7', 'X-CSRF-Token': 'test-csrf' }),
+    }));
   });
 });

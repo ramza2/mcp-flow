@@ -7,7 +7,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Header, Query, Response, status
 
-from app.api.dependencies import DbSessionDep
+from app.api.dependencies import CurrentPrincipalDep, DbSessionDep
 from app.core.errors import AppError
 from app.schemas.auth import (
     ResourceGrantCreate,
@@ -135,6 +135,32 @@ async def patch_user(
         user_id, body, expected_lock_version=expected
     )
     return UserResponse.model_validate(user)
+
+
+@router.delete(
+    "/{user_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    response_class=Response,
+)
+async def delete_user(
+    session: DbSessionDep,
+    principal: CurrentPrincipalDep,
+    user_id: uuid.UUID,
+    if_match: Annotated[str | None, Header(alias="If-Match")] = None,
+) -> Response:
+    """Soft-delete a user (docs/05–06 OPS-USER-01).
+
+    Requires If-Match lock_version. Blocks self-delete, last ACTIVE ADMIN,
+    and operational dependencies. Same TX: revoke sessions, clear roles and
+    direct ResourceGrants, soft-delete, audit ``user.delete``.
+    """
+    expected = _require_if_match(if_match)
+    await UserService(session).delete(
+        user_id,
+        actor_id=principal.user_id,
+        expected_lock_version=expected,
+    )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/{user_id}/roles", response_model=list[RoleResponse])

@@ -278,12 +278,23 @@ GET   /users
 POST  /users
 GET   /users/{user_id}
 PATCH /users/{user_id}
+DELETE /users/{user_id}
 GET   /users/{user_id}/roles
 PUT   /users/{user_id}/roles
 GET   /users/{user_id}/resource-grants
 POST  /users/{user_id}/resource-grants
 DELETE /users/{user_id}/resource-grants/{grant_id}
 ```
+
+`DELETE /users/{user_id}` (OPS-USER-01):
+
+- Soft delete (`deleted_at`). Requires `If-Match: lock_version`.
+- Same auth boundary as existing User management endpoints (authenticated Session + CSRF); no new permission code.
+- Blocks self-delete (`409 USER_SELF_DELETE_FORBIDDEN`).
+- Blocks deleting the last `ACTIVE` user with Role `code=ADMIN` (`409 USER_LAST_ADMIN_PROTECTED`), with row locks to prevent concurrent last-admin bypass.
+- Blocks when operational dependencies remain (`409 USER_HAS_DEPENDENCIES`) with stable `details[]` of `{dependency, count}` for `AGENT` / `WORKFLOW` / `SCHEDULE` / `ACTIVE_EXECUTION`. No cascade delete.
+- Same TX: revoke Sessions, clear `user_roles`, delete direct User ResourceGrants, set `deleted_at`, append Audit action `user.delete`.
+- Preserves Execution / Approval / Audit history. Soft-deleted username/email cannot be reused on `POST /users` or email `PATCH`.
 
 ### Role/Permission
 
