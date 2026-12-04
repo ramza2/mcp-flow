@@ -73,7 +73,11 @@ class UserService:
                 status_code=status.HTTP_409_CONFLICT,
             )
 
-    async def create(self, data: UserCreate) -> User:
+    async def create(
+        self, data: UserCreate, *, actor_id: uuid.UUID | None = None
+    ) -> User:
+        if actor_id is not None:
+            await self._admin.begin_admin_write(actor_id)
         await self._assert_username_available(data.username)
         try:
             user = await self._users.create(

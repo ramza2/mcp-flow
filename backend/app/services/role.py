@@ -42,7 +42,13 @@ class RoleService:
             status_code=status.HTTP_409_CONFLICT,
         )
 
-    async def create(self, data: RoleCreate) -> Role:
+    async def create(
+        self, data: RoleCreate, *, actor_id: uuid.UUID | None = None
+    ) -> Role:
+        if actor_id is not None:
+            from app.services.admin_authz import AdminAuthorization
+
+            await AdminAuthorization(self._session).begin_admin_write(actor_id)
         if await self._roles.get_by_code(data.code) is not None:
             raise AppError(
                 code="RESOURCE_CONFLICT",
@@ -82,8 +88,13 @@ class RoleService:
         role_id: uuid.UUID,
         data: RoleUpdate,
         *,
+        actor_id: uuid.UUID | None = None,
         expected_lock_version: int,
     ) -> Role:
+        if actor_id is not None:
+            from app.services.admin_authz import AdminAuthorization
+
+            await AdminAuthorization(self._session).begin_admin_write(actor_id)
         role = await self._roles.lock_for_update(role_id)
         if role is None:
             raise AppError(
@@ -128,8 +139,13 @@ class RoleService:
         role_id: uuid.UUID,
         data: RolePermissionReplaceRequest,
         *,
+        actor_id: uuid.UUID | None = None,
         expected_lock_version: int,
     ) -> list[Permission]:
+        if actor_id is not None:
+            from app.services.admin_authz import AdminAuthorization
+
+            await AdminAuthorization(self._session).begin_admin_write(actor_id)
         role = await self._roles.lock_for_update(role_id)
         if role is None:
             raise AppError(

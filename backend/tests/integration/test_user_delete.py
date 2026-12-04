@@ -389,3 +389,216 @@ async def test_pg_self_delete_and_version_conflict(
                 expected_lock_version=stale_lock_version,
             )
         assert getattr(conflict.value, "code", None) == "RESOURCE_VERSION_CONFLICT"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_pg_delete_vs_resource_grant_create_race(
+    integration_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Soft-delete and user ResourceGrant create serialize on the user row."""
+    import asyncio
+
+    from app.core.errors import AppError
+    from app.models.auth import ResourceGrant
+    from app.schemas.auth import ResourceGrantCreate
+    from app.services.authorization import ResourceGrantService
+    from sqlalchemy import func
+
+    async with integration_session_factory() as setup:
+        admin_role_id = await _ensure_admin_role(setup)
+        actor = await _create_user(setup)
+        await _grant_admin(setup, user_id=actor.id, admin_role_id=admin_role_id)
+        target = await _create_user(setup)
+        agent = await AgentRepository(setup).create(
+            code=f"pg-grant-{uuid.uuid4().hex[:8]}",
+            name="Grant Target Agent",
+            owner_id=actor.id,
+        )
+        await setup.commit()
+        target_live = await UserRepository(setup).get(target.id)
+        assert target_live is not None
+        actor_id = actor.id
+        target_id = target.id
+        target_version = int(target_live.lock_version)
+        agent_id = agent.id
+
+    async def soft_delete() -> str:
+        async with integration_session_factory() as session:
+            try:
+                await UserService(session).delete(
+                    target_id,
+                    actor_id=actor_id,
+                    expected_lock_version=target_version,
+                )
+                return "deleted"
+            except AppError as exc:
+                return exc.code
+
+    async def create_grant() -> str:
+        async with integration_session_factory() as session:
+            try:
+                await ResourceGrantService(session).create_for_user(
+                    target_id,
+                    ResourceGrantCreate(
+                        resource_type="AGENT",  # type: ignore[arg-type]
+                        resource_id=agent_id,
+                    ),
+                    actor_id=actor_id,
+                )
+                return "granted"
+            except AppError as exc:
+                return exc.code
+
+    results = await asyncio.gather(soft_delete(), create_grant())
+    assert "deleted" in results or "granted" in results
+
+    async with integration_session_factory() as session:
+        target_row = (
+            await session.execute(select(User).where(User.id == target_id))
+        ).scalar_one()
+        grant_count = int(
+            (
+                await session.execute(
+                    select(func.count())
+                    .select_from(ResourceGrant)
+                    .where(ResourceGrant.user_id == target_id)
+                )
+            ).scalar_one()
+        )
+
+    if target_row.deleted_at is not None:
+        assert "deleted" in results
+        # Soft-delete clears direct grants in the same TX; a concurrent grant
+        # that committed first is revoked, and a late grant sees NOT_FOUND.
+        assert grant_count == 0
+    else:
+        assert "granted" in results
+        assert grant_count >= 1
+        assert "deleted" not in results
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_pg_delete_vs_execution_create_race(
+    integration_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Soft-delete and requester Execution create serialize via ownership lock."""
+    import asyncio
+
+    from app.core.errors import AppError
+    from app.models.execution import Execution
+    from app.services.admin_authz import AdminAuthorization
+    from sqlalchemy import func
+
+    async with integration_session_factory() as setup:
+        admin_role_id = await _ensure_admin_role(setup)
+        actor = await _create_user(setup)
+        await _grant_admin(setup, user_id=actor.id, admin_role_id=admin_role_id)
+        requester = await _create_user(setup)
+        requester_live = await UserRepository(setup).get(requester.id)
+        assert requester_live is not None
+        actor_id = actor.id
+        requester_id = requester.id
+        requester_version = int(requester_live.lock_version)
+
+    async def soft_delete() -> str:
+        async with integration_session_factory() as session:
+            try:
+                await UserService(session).delete(
+                    requester_id,
+                    actor_id=actor_id,
+                    expected_lock_version=requester_version,
+                )
+                return "deleted"
+            except AppError as exc:
+                return exc.code
+
+    async def create_execution() -> str:
+        """Mirrors creation-path lock then durable Execution insert."""
+        async with integration_session_factory() as session:
+            try:
+                await AdminAuthorization(session).lock_user_for_ownership(
+                    requester_id
+                )
+                now = datetime.now(UTC)
+                session.add(
+                    Execution(
+                        id=uuid.uuid4(),
+                        source_type="MANUAL_TOOL_TEST",
+                        trigger_type="USER",
+                        requester_id=requester_id,
+                        status="CREATED",
+                        plan_schema_version="1.0",
+                        plan_snapshot={"steps": []},
+                        plan_hash="b" * 64,
+                        input_snapshot={},
+                        policy_snapshot={},
+                        requested_at=now,
+                        lock_version=1,
+                    )
+                )
+                await session.commit()
+                return "created"
+            except AppError as exc:
+                return exc.code
+
+    results = await asyncio.gather(soft_delete(), create_execution())
+    assert "deleted" in results or "created" in results
+
+    async with integration_session_factory() as session:
+        requester_row = (
+            await session.execute(select(User).where(User.id == requester_id))
+        ).scalar_one()
+        exec_count = int(
+            (
+                await session.execute(
+                    select(func.count())
+                    .select_from(Execution)
+                    .where(Execution.requester_id == requester_id)
+                )
+            ).scalar_one()
+        )
+
+    if requester_row.deleted_at is not None:
+        assert "deleted" in results
+        assert exec_count == 0
+        assert "created" not in results
+    else:
+        assert "created" in results
+        assert exec_count >= 1
+        assert "USER_HAS_DEPENDENCIES" in results
+        assert "deleted" not in results
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_pg_inactive_user_may_still_receive_resource_grant(
+    integration_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """INACTIVE live users keep the existing ResourceGrant create contract."""
+    from app.schemas.auth import ResourceGrantCreate
+    from app.services.authorization import ResourceGrantService
+
+    async with integration_session_factory() as session:
+        admin_role_id = await _ensure_admin_role(session)
+        actor = await _create_user(session)
+        await _grant_admin(session, user_id=actor.id, admin_role_id=admin_role_id)
+        inactive = await _create_user(session, status="INACTIVE")
+        agent = await AgentRepository(session).create(
+            code=f"pg-inact-{uuid.uuid4().hex[:8]}",
+            name="Inactive Grant Agent",
+            owner_id=actor.id,
+        )
+        await session.commit()
+
+        grant = await ResourceGrantService(session).create_for_user(
+            inactive.id,
+            ResourceGrantCreate(
+                resource_type="AGENT",  # type: ignore[arg-type]
+                resource_id=agent.id,
+            ),
+            actor_id=actor.id,
+        )
+        assert grant.user_id == inactive.id
+        assert grant.resource_id == agent.id

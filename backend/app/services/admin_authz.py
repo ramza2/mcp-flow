@@ -88,11 +88,45 @@ class AdminAuthorization:
             .all()
         )
 
+    async def begin_admin_write(self, actor_id: uuid.UUID) -> list[User]:
+        """Lock ACTIVE ADMINs then re-validate actor for admin mutations.
+
+        Holds the ordered ADMIN ``FOR UPDATE`` set through the caller's TX so a
+        concurrent ADMIN revoke/delete cannot leave a stale actor authorized.
+        """
+        active_admins = await self.lock_active_admin_users()
+        await self.require_admin(actor_id)
+        return active_admins
+
+    async def lock_user_for_live_row(self, user_id: uuid.UUID) -> User:
+        """FOR SHARE lock proving the user row is still live (not soft-deleted).
+
+        Allows INACTIVE/LOCKED so ResourceGrant contracts for non-ACTIVE users
+        remain intact while still serializing against soft-delete.
+        """
+        result = await self._session.execute(
+            select(User)
+            .where(
+                User.id == user_id,
+                User.deleted_at.is_(None),
+            )
+            .with_for_update(read=True)
+        )
+        user = result.scalar_one_or_none()
+        if user is None:
+            raise AppError(
+                code="NOT_FOUND",
+                message="User not found.",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
+        return user
+
     async def lock_user_for_ownership(self, user_id: uuid.UUID) -> User:
-        """FOR SHARE lock proving owner is still a live ACTIVE user.
+        """FOR SHARE lock proving owner/requester is still a live ACTIVE user.
 
         Serializes against soft-delete (which holds FOR UPDATE on the same row)
-        so a concurrent delete cannot leave orphan owned resources.
+        so a concurrent delete cannot leave orphan owned resources or new
+        Executions for a deleted requester.
         """
         result = await self._session.execute(
             select(User)

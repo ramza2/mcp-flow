@@ -289,6 +289,13 @@ class ExecutionCreationService:
         )
 
     async def _preflight(self, request: Any) -> dict[str, Any]:
+        from app.services.admin_authz import AdminAuthorization
+
+        # Serialize requester soft-delete against AgentRequest Execution create.
+        await AdminAuthorization(self._session).lock_user_for_ownership(
+            request.requester_id
+        )
+
         validation = await self._validations.get_latest_for_agent_request(request.id)
         if (
             validation is None

@@ -8,6 +8,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Header, Query, Response, status
 
 from app.api.dependencies import (
+    AdminPrincipalDep,
     CurrentPrincipalDep,
     DbSessionDep,
     require_admin_principal,
@@ -118,8 +119,12 @@ async def list_users(
 
 
 @router.post("", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
-async def create_user(session: DbSessionDep, body: UserCreate) -> UserResponse:
-    user = await UserService(session).create(body)
+async def create_user(
+    session: DbSessionDep,
+    principal: AdminPrincipalDep,
+    body: UserCreate,
+) -> UserResponse:
+    user = await UserService(session).create(body, actor_id=principal.user_id)
     return UserResponse.model_validate(user)
 
 
@@ -228,9 +233,14 @@ async def list_user_resource_grants(
     status_code=status.HTTP_201_CREATED,
 )
 async def create_user_resource_grant(
-    session: DbSessionDep, user_id: uuid.UUID, body: ResourceGrantCreate
+    session: DbSessionDep,
+    principal: AdminPrincipalDep,
+    user_id: uuid.UUID,
+    body: ResourceGrantCreate,
 ) -> ResourceGrantResponse:
-    grant = await ResourceGrantService(session).create_for_user(user_id, body)
+    grant = await ResourceGrantService(session).create_for_user(
+        user_id, body, actor_id=principal.user_id
+    )
     return ResourceGrantResponse.model_validate(grant)
 
 
@@ -240,7 +250,12 @@ async def create_user_resource_grant(
     response_class=Response,
 )
 async def delete_user_resource_grant(
-    session: DbSessionDep, user_id: uuid.UUID, grant_id: uuid.UUID
+    session: DbSessionDep,
+    principal: AdminPrincipalDep,
+    user_id: uuid.UUID,
+    grant_id: uuid.UUID,
 ) -> Response:
-    await ResourceGrantService(session).delete_for_user(user_id, grant_id)
+    await ResourceGrantService(session).delete_for_user(
+        user_id, grant_id, actor_id=principal.user_id
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)

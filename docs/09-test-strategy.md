@@ -711,7 +711,7 @@ Dataset은 평가 전 FROZEN하고 실행 중 정답을 변경하지 않는다.
 - Outbox 원자성
 - FTS/pgvector Tool retrieval
 - RBAC 목록 query
-- OPS-USER-01 User soft-delete: ADMIN Role gate on `/users`·`/roles`·`/permissions` (non-admin 403; `/auth/*` unchanged), If-Match, self-delete / last ACTIVE ADMIN on delete·status·ADMIN role revoke (ordered locks + PG concurrency), dependency 409, session·role·direct grant cleanup same TX, username reuse blocked (email contract unchanged), ownership create vs delete race, history preserved (`user.delete` audit)
+- OPS-USER-01 User soft-delete: ADMIN Role gate on `/users`·`/roles`·`/permissions` (non-admin 403; `/auth/*` unchanged), If-Match, self-delete / last ACTIVE ADMIN on delete·status·ADMIN role revoke (ordered locks + PG concurrency), dependency 409, session·role·direct grant cleanup same TX, username reuse blocked (email contract unchanged), ownership/grant/execution create vs delete races (INACTIVE grant kept), history preserved (`user.delete` audit)
 - pagination/filter/sort
 - Schedule occurrence uniqueness
 - Audit append-only 권한
