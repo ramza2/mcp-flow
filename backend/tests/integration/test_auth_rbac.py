@@ -9,6 +9,7 @@ import uuid
 import pytest
 from alembic import command
 from alembic.config import Config
+from app.bootstrap.approval_policy_manage import ADMIN_ROLE_CODE
 from app.core.errors import AppError
 from app.domain.enums import (
     BOOTSTRAP_PERMISSION_CODES,
@@ -33,6 +34,37 @@ from app.services.user import UserService
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+async def _ensure_admin_role(session: AsyncSession) -> uuid.UUID:
+    roles = RoleRepository(session)
+    existing = await roles.get_by_code(ADMIN_ROLE_CODE)
+    if existing is not None:
+        return existing.id
+    role = await roles.create(code=ADMIN_ROLE_CODE, name="Administrator", description="pg admin")
+    await session.flush()
+    return role.id
+
+
+async def _seed_admin_actor(session: AsyncSession) -> uuid.UUID:
+    suffix = uuid.uuid4().hex[:8]
+    actor = await UserService(session).create(
+        UserCreate(
+            username=f"admin-{suffix}",
+            display_name=f"Admin {suffix}",
+            email=f"admin-{suffix}@example.com",
+            status=UserStatus.ACTIVE,
+        )
+    )
+    admin_role_id = await _ensure_admin_role(session)
+    live = await UserRepository(session).get(actor.id)
+    assert live is not None
+    await UserService(session).replace_roles(
+        actor.id,
+        UserRoleReplaceRequest(role_ids=[admin_role_id]),
+        expected_lock_version=live.lock_version,
+    )
+    return actor.id
 
 
 @pytest.mark.integration
@@ -86,9 +118,7 @@ async def test_rbac_db_constraints(
             email=f"{username}@example.com",
             status=UserStatus.ACTIVE,
         )
-        role = await RoleRepository(session).create(
-            code=role_code, name="R", description=None
-        )
+        role = await RoleRepository(session).create(code=role_code, name="R", description=None)
         await session.commit()
         user_id = user.id
         role_id = role.id
@@ -106,9 +136,7 @@ async def test_rbac_db_constraints(
 
     async with integration_session_factory() as session:
         with pytest.raises(IntegrityError):
-            await RoleRepository(session).create(
-                code=role_code, name="Dup", description=None
-            )
+            await RoleRepository(session).create(code=role_code, name="Dup", description=None)
             await session.commit()
         await session.rollback()
 
@@ -142,8 +170,7 @@ async def test_rbac_db_constraints(
         with pytest.raises(IntegrityError):
             await session.execute(
                 text(
-                    "INSERT INTO roles (id, code, name, lock_version) "
-                    "VALUES (:id, :code, 'Bad', 0)"
+                    "INSERT INTO roles (id, code, name, lock_version) VALUES (:id, :code, 'Bad', 0)"
                 ),
                 {"id": uuid.uuid4(), "code": f"lv-{uuid.uuid4().hex[:6]}"},
             )
@@ -222,17 +249,11 @@ async def test_rbac_db_constraints(
     async with integration_session_factory() as session:
         with pytest.raises(IntegrityError):
             await session.execute(
-                text(
-                    "INSERT INTO user_roles (user_id, role_id) "
-                    "VALUES (:user_id, :role_id)"
-                ),
+                text("INSERT INTO user_roles (user_id, role_id) VALUES (:user_id, :role_id)"),
                 {"user_id": user_id, "role_id": role_id},
             )
             await session.execute(
-                text(
-                    "INSERT INTO user_roles (user_id, role_id) "
-                    "VALUES (:user_id, :role_id)"
-                ),
+                text("INSERT INTO user_roles (user_id, role_id) VALUES (:user_id, :role_id)"),
                 {"user_id": user_id, "role_id": role_id},
             )
             await session.commit()
@@ -245,6 +266,7 @@ async def test_concurrent_user_patch(
     integration_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     async with integration_session_factory() as session:
+        actor_id = await _seed_admin_actor(session)
         user = await UserService(session).create(
             UserCreate(
                 username=f"cas-{uuid.uuid4().hex[:8]}",
@@ -263,6 +285,7 @@ async def test_concurrent_user_patch(
                 updated = await service.update(
                     user_id,
                     UserUpdate(display_name=name, lock_version=current.lock_version),
+                    actor_id=actor_id,
                     expected_lock_version=int(current.lock_version),
                 )
                 return updated.display_name
@@ -529,9 +552,7 @@ async def test_authorization_revocation_and_soft_deleted_role(
         )
         grants = await ResourceGrantService(session).list_for_role(grant_role_id)
         assert grants[1] == 1
-        await ResourceGrantService(session).delete_for_role(
-            grant_role_id, grants[0][0].id
-        )
+        await ResourceGrantService(session).delete_for_role(grant_role_id, grants[0][0].id)
 
     async with integration_session_factory() as session:
         missing_grant = await AuthorizationResolver(session).authorize_resource(
@@ -567,9 +588,7 @@ async def test_authorization_revocation_and_soft_deleted_role(
             expected_lock_version=int(user.lock_version),
         )
         await session.execute(
-            update(Role)
-            .where(Role.id == dead_perm_role.id)
-            .values(deleted_at=datetime.now(UTC))
+            update(Role).where(Role.id == dead_perm_role.id).values(deleted_at=datetime.now(UTC))
         )
         await session.commit()
         dead_perm_role_id = dead_perm_role.id
@@ -606,15 +625,11 @@ async def test_authorization_revocation_and_soft_deleted_role(
         user = await UserService(session).get(user_id)
         await UserService(session).replace_roles(
             user_id,
-            UserRoleReplaceRequest(
-                role_ids=[other_perm_role_id, dead_grant_role.id]
-            ),
+            UserRoleReplaceRequest(role_ids=[other_perm_role_id, dead_grant_role.id]),
             expected_lock_version=int(user.lock_version),
         )
         await session.execute(
-            update(Role)
-            .where(Role.id == dead_grant_role.id)
-            .values(deleted_at=datetime.now(UTC))
+            update(Role).where(Role.id == dead_grant_role.id).values(deleted_at=datetime.now(UTC))
         )
         await session.commit()
 
@@ -630,9 +645,7 @@ async def test_authorization_revocation_and_soft_deleted_role(
         from app.models.auth import User
 
         await session.execute(
-            update(User)
-            .where(User.id == user_id)
-            .values(deleted_at=datetime.now(UTC))
+            update(User).where(User.id == user_id).values(deleted_at=datetime.now(UTC))
         )
         await session.commit()
 

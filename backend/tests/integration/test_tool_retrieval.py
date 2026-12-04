@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 import pytest
+from app.bootstrap.approval_policy_manage import ADMIN_ROLE_CODE
 from app.core.errors import AppError
 from app.domain.enums import (
     AgentToolGrantEffect,
@@ -33,8 +34,9 @@ from app.repositories.mcp_server import MCPServerRepository
 from app.repositories.mcp_tool import MCPToolRepository
 from app.repositories.mcp_tool_policy import MCPToolPolicyRepository
 from app.repositories.mcp_tool_verification import MCPToolVerificationRepository
-from app.repositories.role import PermissionRepository
+from app.repositories.role import PermissionRepository, RoleRepository
 from app.repositories.tool_embedding import ToolEmbeddingRepository
+from app.repositories.user import UserRepository
 from app.schemas.auth import (
     ResourceGrantCreate,
     RoleCreate,
@@ -52,9 +54,7 @@ from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
-async def _create_active_profile(
-    session: AsyncSession, *, model: str = "emb"
-) -> Any:
+async def _create_active_profile(session: AsyncSession, *, model: str = "emb") -> Any:
     profile = await EmbeddingProfileRepository(session).create(
         code=f"emb-{uuid.uuid4().hex[:8]}",
         name="Active",
@@ -94,9 +94,7 @@ def _embed_client(
             json={"object": "list", "data": data, "model": "emb-test"},
         )
 
-    http = httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), follow_redirects=False
-    )
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
     return ModelProviderClient(http=http)
 
 
@@ -142,9 +140,7 @@ async def _seed_active_tool(
     return server.id, tool.id, version.id
 
 
-async def _seed_agent_version(
-    session: AsyncSession, *, grants: list[dict[str, Any]]
-) -> uuid.UUID:
+async def _seed_agent_version(session: AsyncSession, *, grants: list[dict[str, Any]]) -> uuid.UUID:
     llm = await LLMProfileRepository(session).create(
         code=f"llm-{uuid.uuid4().hex[:8]}",
         name="Retrieval LLM",
@@ -171,6 +167,37 @@ async def _seed_agent_version(
     await AgentToolGrantRepository(session).replace_all(version.id, grants)
     await session.flush()
     return version.id
+
+
+async def _ensure_admin_role(session: AsyncSession) -> uuid.UUID:
+    roles = RoleRepository(session)
+    existing = await roles.get_by_code(ADMIN_ROLE_CODE)
+    if existing is not None:
+        return existing.id
+    role = await roles.create(code=ADMIN_ROLE_CODE, name="Administrator", description="pg admin")
+    await session.flush()
+    return role.id
+
+
+async def _seed_admin_actor(session: AsyncSession) -> uuid.UUID:
+    suffix = uuid.uuid4().hex[:8]
+    actor = await UserService(session).create(
+        UserCreate(
+            username=f"admin-{suffix}",
+            display_name=f"Admin {suffix}",
+            email=f"admin-{suffix}@example.com",
+            status=UserStatus.ACTIVE,
+        )
+    )
+    admin_role_id = await _ensure_admin_role(session)
+    live = await UserRepository(session).get(actor.id)
+    assert live is not None
+    await UserService(session).replace_roles(
+        actor.id,
+        UserRoleReplaceRequest(role_ids=[admin_role_id]),
+        expected_lock_version=live.lock_version,
+    )
+    return actor.id
 
 
 async def _seed_authorized_user(
@@ -286,9 +313,7 @@ async def test_authorized_hybrid_retrieval_happy_path(
                 {"mcp_tool_id": tool_c, "effect": AgentToolGrantEffect.ALLOW.value},
             ],
         )
-        user_id, _ = await _seed_authorized_user(
-            session, tool_ids=[tool_a, tool_b, tool_c]
-        )
+        user_id, _ = await _seed_authorized_user(session, tool_ids=[tool_a, tool_b, tool_c])
         await _seed_embedding(
             session,
             tool_version_id=ver_a,
@@ -459,9 +484,7 @@ async def test_agent_deny_missing_grant_and_role_soft_delete(
     query = "weather"
     provider = _embed_client({query: [1.0, 0.0, 0.0, 0.0]})
     async with integration_session_factory() as session:
-        result = await ToolRetrievalService(
-            session, model_provider=provider
-        ).retrieve(
+        result = await ToolRetrievalService(session, model_provider=provider).retrieve(
             user_id=user_id,
             agent_version_id=agent_version_id,
             query_text=query,
@@ -478,9 +501,7 @@ async def test_agent_deny_missing_grant_and_role_soft_delete(
         )
         await session.commit()
 
-        result2 = await ToolRetrievalService(
-            session, model_provider=provider
-        ).retrieve(
+        result2 = await ToolRetrievalService(session, model_provider=provider).retrieve(
             user_id=user_id,
             agent_version_id=agent_version_id,
             query_text=query,
@@ -568,8 +589,7 @@ async def test_lifecycle_policy_verification_embedding_statuses(
         agent_version_id = await _seed_agent_version(
             session,
             grants=[
-                {"mcp_tool_id": tid, "effect": AgentToolGrantEffect.ALLOW.value}
-                for tid in tool_ids
+                {"mcp_tool_id": tid, "effect": AgentToolGrantEffect.ALLOW.value} for tid in tool_ids
             ],
         )
         user_id, _ = await _seed_authorized_user(session, tool_ids=tool_ids)
@@ -642,17 +662,11 @@ async def test_lifecycle_policy_verification_embedding_statuses(
         assert "stale_emb_weather" not in by_name
         assert "policy_weather" in by_name
         assert by_name["policy_weather"].allow_auto_select is False
-        assert (
-            by_name["policy_weather"].descriptor.risk_class
-            == RiskClass.DESTRUCTIVE.value
-        )
+        assert by_name["policy_weather"].descriptor.risk_class == RiskClass.DESTRUCTIVE.value
         assert "failed_emb_weather" in by_name
         assert by_name["failed_emb_weather"].vector_rank is None
         assert "no_policy_weather" in by_name
-        assert (
-            by_name["no_policy_weather"].descriptor.risk_class
-            == RiskClass.UNKNOWN.value
-        )
+        assert by_name["no_policy_weather"].descriptor.risk_class == RiskClass.UNKNOWN.value
         assert by_name["no_policy_weather"].policy_present is False
 
 
@@ -690,9 +704,7 @@ async def test_profile_scope_and_activation_race_retry(
                 {"mcp_tool_id": tool_b, "effect": AgentToolGrantEffect.ALLOW.value},
             ],
         )
-        user_id, _ = await _seed_authorized_user(
-            session, tool_ids=[tool_a, tool_b]
-        )
+        user_id, _ = await _seed_authorized_user(session, tool_ids=[tool_a, tool_b])
         # Profile A index only for tool_a; Profile B index only for tool_b.
         await _seed_embedding(
             session,
@@ -773,9 +785,7 @@ async def test_profile_scope_and_activation_race_retry(
 
     async with integration_session_factory() as session:
         activator = asyncio.create_task(_activate_b())
-        result = await ToolRetrievalService(
-            session, model_provider=delayed
-        ).retrieve(
+        result = await ToolRetrievalService(session, model_provider=delayed).retrieve(
             user_id=user_id,
             agent_version_id=agent_version_id,
             query_text="profile B weather UNIQUE_B_TOKEN",
@@ -817,9 +827,7 @@ async def test_profile_race_twice_raises_conflict(
             flip["n"] += 1
             async with integration_session_factory() as other_session:
                 target_id = other_id if flip["n"] % 2 == 1 else profile_id
-                current = await EmbeddingProfileRepository(other_session).get(
-                    target_id
-                )
+                current = await EmbeddingProfileRepository(other_session).get(target_id)
                 assert current is not None
                 await EmbeddingProfileService(other_session).activate_for_tools(
                     target_id,
@@ -829,16 +837,13 @@ async def test_profile_race_twice_raises_conflict(
 
     async with integration_session_factory() as session:
         with pytest.raises(AppError) as exc:
-            await ToolRetrievalService(
-                session, model_provider=_AlwaysStale()
-            ).retrieve(
+            await ToolRetrievalService(session, model_provider=_AlwaysStale()).retrieve(
                 user_id=user_id,
                 agent_version_id=agent_version_id,
                 query_text="weather",
             )
         assert exc.value.code == "RESOURCE_CONFLICT"
         assert "changed during retrieval" in exc.value.message
-
 
 
 @pytest.mark.integration
@@ -932,9 +937,7 @@ async def test_permission_missing_excludes_even_with_direct_grant(
             agent_version_id=agent_version_id,
             query_text=query,
         )
-        assert [c.descriptor.name for c in result2.candidates] == [
-            "needs_permission_weather"
-        ]
+        assert [c.descriptor.name for c in result2.candidates] == ["needs_permission_weather"]
         decision2 = await AuthorizationResolver(session).authorize_resource(
             user_id, "mcp.tool.execute", "MCP_TOOL", tool_id
         )
@@ -963,6 +966,7 @@ async def test_inactive_and_locked_users_excluded(
                 }
             ],
         )
+        actor_id = await _seed_admin_actor(session)
         user_id, _ = await _seed_authorized_user(session, tool_ids=[tool_id])
         await _seed_embedding(
             session,
@@ -982,13 +986,12 @@ async def test_inactive_and_locked_users_excluded(
             await UserService(session).update(
                 user_id,
                 UserUpdate(status=status_value),
+                actor_id=actor_id,
                 expected_lock_version=user.lock_version,
             )
             await session.commit()
 
-            result = await ToolRetrievalService(
-                session, model_provider=provider
-            ).retrieve(
+            result = await ToolRetrievalService(session, model_provider=provider).retrieve(
                 user_id=user_id,
                 agent_version_id=agent_version_id,
                 query_text=query,
@@ -1005,12 +1008,11 @@ async def test_inactive_and_locked_users_excluded(
         await UserService(session).update(
             user_id,
             UserUpdate(status=UserStatus.ACTIVE.value),
+            actor_id=actor_id,
             expected_lock_version=user.lock_version,
         )
         await session.commit()
-        result = await ToolRetrievalService(
-            session, model_provider=provider
-        ).retrieve(
+        result = await ToolRetrievalService(session, model_provider=provider).retrieve(
             user_id=user_id,
             agent_version_id=agent_version_id,
             query_text=query,
@@ -1077,9 +1079,7 @@ async def test_authorization_resolver_parity_matrix(
 
     async def _names(user: uuid.UUID) -> list[str]:
         async with integration_session_factory() as session:
-            result = await ToolRetrievalService(
-                session, model_provider=provider
-            ).retrieve(
+            result = await ToolRetrievalService(session, model_provider=provider).retrieve(
                 user_id=user,
                 agent_version_id=agent_version_id,
                 query_text=query,
@@ -1102,9 +1102,7 @@ async def test_authorization_resolver_parity_matrix(
     # Soft-delete role → role grant/permission evaporate together.
     async with integration_session_factory() as session:
         await session.execute(
-            update(Role)
-            .where(Role.id == role_id)
-            .values(deleted_at=datetime.now(UTC))
+            update(Role).where(Role.id == role_id).values(deleted_at=datetime.now(UTC))
         )
         await session.commit()
 
