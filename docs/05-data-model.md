@@ -178,6 +178,13 @@ User soft delete (OPS-USER-01):
 - 삭제 TX에서 해당 User의 활성 Session을 폐기하고, `user_roles`와 직접 `resource_grants`만 회수한다.
 - 소유 Agent/Workflow, Schedule, 진행 중 Execution 등 운영 의존성이 있으면 삭제하지 않는다.
 
+User password management (OPS-USER-02):
+
+- `password_hash`는 Argon2id로만 저장한다. 평문 password / hash는 API 응답·Audit·로그에 노출하지 않는다.
+- `POST /users`는 선택적 초기 `password`와 `role_ids`를 같은 TX에서 처리할 수 있다(생략 시 기존 metadata-only 생성 계약 유지).
+- 관리자 비밀번호 재설정은 `lock_version` CAS + Session 전량 폐기 + Audit `user.password_reset`을 같은 TX에서 수행한다.
+- 비밀번호 길이 정책은 기존과 동일하다(8–1024, whitespace 미제거).
+
 `resource_grants`:
 
 ```text

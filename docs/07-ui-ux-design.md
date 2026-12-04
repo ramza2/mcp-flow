@@ -125,7 +125,13 @@ OPS-USER-01 사용자 삭제 UX:
 - 목록·상세에 삭제 버튼과 한글 확인창을 제공한다. 확인 후에만 `DELETE /users/{id}` + `If-Match`를 호출한다.
 - 자기 자신은 버튼을 비활성화하고 안내한다. 마지막 ACTIVE 관리자·운영 의존성·버전 충돌·권한 부족은 서버 error code 기준 한글 안내로 표시한다.
 - 버전 충돌 시 최신 사용자를 다시 조회한다. `PermissionGate`는 UX 보조일 뿐이며 Backend가 최종 권한이다.
-- 등록·수정·비활성화·역할/ResourceGrant 관리 흐름은 유지한다.
+- 삭제 확인 문구는 soft-deleted `username` 재사용 불가만 안내한다. 이메일 재사용 금지처럼 잘못된 문구를 쓰지 않는다.
+
+OPS-USER-02 사용자 등록·수정 UX:
+
+- 목록에 `사용자 등록` 버튼과 한글 등록 폼(아이디/이름/이메일/초기 비밀번호/비밀번호 확인/역할/상태)을 제공한다.
+- 상세 기본 정보에서 이름·이메일·상태를 수정하고, 비밀번호 재설정 대화상자를 제공한다. 아이디(username)는 수정하지 않는다.
+- 역할/ResourceGrant/삭제 UI는 유지한다. 중복 아이디·입력 오류·권한 부족·version conflict는 한글 안내로 표시한다.
 | `SCR-RBAC-001` | Role/Permission | `/admin/roles` |
 | `SCR-APR-POL-001` | Approval Policy | `/admin/approval-policies` |
 | `SCR-MDL-001` | Model Profile 목록 | `/admin/model-profiles` |

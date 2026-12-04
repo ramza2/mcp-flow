@@ -126,9 +126,7 @@ async def test_user_crud_statuses_and_injections(db_client: AsyncClient) -> None
         assert patched.json()["status"] == status_value
         current = patched.json()
 
-    unknown_status = await db_client.post(
-        USERS, json=_user_body(status="DISABLED")
-    )
+    unknown_status = await db_client.post(USERS, json=_user_body(status="DISABLED"))
     assert unknown_status.status_code == 422
 
     unknown_field = await db_client.patch(
@@ -138,14 +136,18 @@ async def test_user_crud_statuses_and_injections(db_client: AsyncClient) -> None
     )
     assert unknown_field.status_code == 422
 
-    password_inject = await db_client.post(
-        USERS, json=_user_body(password="secret")
+    # OPS-USER-02: optional password is accepted; raw hash injection stays forbidden.
+    password_ok = await db_client.post(
+        USERS, json=_user_body(password="correct-horse-battery-staple")
     )
-    assert password_inject.status_code == 422
+    assert password_ok.status_code == 201, password_ok.text
+    assert "password" not in password_ok.json()
+    assert "password_hash" not in password_ok.json()
 
-    password_hash_inject = await db_client.post(
-        USERS, json=_user_body(password_hash="x")
-    )
+    password_too_short = await db_client.post(USERS, json=_user_body(password="short"))
+    assert password_too_short.status_code == 422
+
+    password_hash_inject = await db_client.post(USERS, json=_user_body(password_hash="x"))
     assert password_hash_inject.status_code == 422
 
     username_patch = await db_client.patch(
@@ -170,9 +172,7 @@ async def test_user_crud_statuses_and_injections(db_client: AsyncClient) -> None
     )
     assert missing.status_code == 404
 
-    dup = await db_client.post(
-        USERS, json=_user_body(username=created["username"])
-    )
+    dup = await db_client.post(USERS, json=_user_body(username=created["username"]))
     assert dup.status_code == 409
     assert dup.json()["error"]["code"] == "RESOURCE_CONFLICT"
 
@@ -240,9 +240,10 @@ async def test_permission_catalog_bootstrap_and_read_only(
 
     assert (await db_client.post(PERMS, json={"code": "x"})).status_code in {404, 405}
     first = listing.json()["items"][0]
-    assert (
-        await db_client.patch(f"{PERMS}/{first['id']}", json={"name": "x"})
-    ).status_code in {404, 405}
+    assert (await db_client.patch(f"{PERMS}/{first['id']}", json={"name": "x"})).status_code in {
+        404,
+        405,
+    }
 
 
 @pytest.mark.asyncio
@@ -428,14 +429,10 @@ async def test_user_resource_grant_crud(
     assert dup.status_code == 409
     assert dup.json()["error"]["code"] == "RESOURCE_CONFLICT"
 
-    wrong = await db_client.delete(
-        f"{USERS}/{other['id']}/resource-grants/{grant_id}"
-    )
+    wrong = await db_client.delete(f"{USERS}/{other['id']}/resource-grants/{grant_id}")
     assert wrong.status_code == 404
 
-    deleted = await db_client.delete(
-        f"{USERS}/{user['id']}/resource-grants/{grant_id}"
-    )
+    deleted = await db_client.delete(f"{USERS}/{user['id']}/resource-grants/{grant_id}")
     assert deleted.status_code == 204
     listing = await db_client.get(f"{USERS}/{user['id']}/resource-grants")
     assert listing.json()["total"] == 0
@@ -459,9 +456,7 @@ async def test_role_resource_grant_crud(
     listing = await db_client.get(f"{ROLES}/{role['id']}/resource-grants")
     assert listing.json()["total"] == 1
 
-    deleted = await db_client.delete(
-        f"{ROLES}/{role['id']}/resource-grants/{grant_id}"
-    )
+    deleted = await db_client.delete(f"{ROLES}/{role['id']}/resource-grants/{grant_id}")
     assert deleted.status_code == 204
 
 
@@ -557,13 +552,9 @@ async def test_authorization_resolver_matrix(
         assert server_grant.allowed is True
 
     # Replace direct grant with MCP_SERVER only — tool authorize must deny
-    grants = (
-        await db_client.get(f"{USERS}/{user['id']}/resource-grants")
-    ).json()["items"]
+    grants = (await db_client.get(f"{USERS}/{user['id']}/resource-grants")).json()["items"]
     for grant in grants:
-        await db_client.delete(
-            f"{USERS}/{user['id']}/resource-grants/{grant['id']}"
-        )
+        await db_client.delete(f"{USERS}/{user['id']}/resource-grants/{grant['id']}")
     await db_client.post(
         f"{USERS}/{user['id']}/resource-grants",
         json={"resource_type": "MCP_SERVER", "resource_id": str(server_id)},
@@ -609,13 +600,9 @@ async def test_authorization_resolver_matrix(
         json={"permission_ids": [execute_id]},
     )
     # clear user grants; add role grant
-    grants = (
-        await db_client.get(f"{USERS}/{user['id']}/resource-grants")
-    ).json()["items"]
+    grants = (await db_client.get(f"{USERS}/{user['id']}/resource-grants")).json()["items"]
     for grant in grants:
-        await db_client.delete(
-            f"{USERS}/{user['id']}/resource-grants/{grant['id']}"
-        )
+        await db_client.delete(f"{USERS}/{user['id']}/resource-grants/{grant['id']}")
     await db_client.post(
         f"{ROLES}/{role['id']}/resource-grants",
         json={"resource_type": "MCP_TOOL", "resource_id": str(tool_id)},

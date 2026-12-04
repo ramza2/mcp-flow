@@ -7,16 +7,27 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.auth.passwords import MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH
 from app.domain.enums import ResourceGrantResourceType, UserStatus
 
 
 class UserCreate(BaseModel):
+    """Create User. Optional ``password`` / ``role_ids`` (OPS-USER-02).
+
+    Omitting ``password`` preserves the metadata-only create contract.
+    Password is never echoed in responses; whitespace is not stripped.
+    """
+
     model_config = ConfigDict(extra="forbid")
 
     username: str = Field(min_length=1, max_length=128)
     display_name: str = Field(min_length=1, max_length=255)
     email: str = Field(min_length=1, max_length=320)
     status: UserStatus
+    password: str | None = Field(
+        default=None, min_length=MIN_PASSWORD_LENGTH, max_length=MAX_PASSWORD_LENGTH
+    )
+    role_ids: list[uuid.UUID] | None = None
 
     @field_validator("username", "display_name", "email")
     @classmethod
@@ -157,6 +168,15 @@ class PermissionListResponse(BaseModel):
     page_size: int
     total: int
     has_next: bool
+
+
+class UserPasswordResetRequest(BaseModel):
+    """Admin password reset body (OPS-USER-02). Never returned in responses."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    password: str = Field(min_length=MIN_PASSWORD_LENGTH, max_length=MAX_PASSWORD_LENGTH)
+    lock_version: int | None = Field(default=None, ge=1)
 
 
 class UserRoleReplaceRequest(BaseModel):

@@ -71,6 +71,48 @@ export const listUsers = (options: PageOptions = {}) => listPage<AdminUser>('/us
 export const getUser = (id: string, signal?: AbortSignal) =>
   apiRequest<AdminUser>(`/users/${id}`, { signal });
 
+export type CreateUserInput = {
+  username: string;
+  display_name: string;
+  email: string;
+  status: UserStatus;
+  password?: string;
+  role_ids?: string[];
+};
+
+export type UpdateUserInput = {
+  display_name?: string;
+  email?: string;
+  status?: UserStatus;
+  lock_version?: number;
+};
+
+/** Create user. Optional password + role_ids in one request (OPS-USER-02). */
+export function createUser(input: CreateUserInput) {
+  return apiRequest<AdminUser>('/users', {
+    method: 'POST',
+    body: input,
+  });
+}
+
+/** Patch user profile fields. Requires If-Match lock_version. */
+export function updateUser(id: string, lockVersion: number, input: UpdateUserInput) {
+  return apiRequest<AdminUser>(`/users/${id}`, {
+    method: 'PATCH',
+    headers: { 'If-Match': String(lockVersion) },
+    body: { ...input, lock_version: lockVersion },
+  });
+}
+
+/** Admin password reset. Requires If-Match; revokes sessions server-side. */
+export function resetUserPassword(id: string, lockVersion: number, password: string) {
+  return apiRequest<AdminUser>(`/users/${id}/password`, {
+    method: 'POST',
+    headers: { 'If-Match': String(lockVersion) },
+    body: { password, lock_version: lockVersion },
+  });
+}
+
 /** Soft-delete user. Requires If-Match lock_version (docs/06 OPS-USER-01). */
 export function deleteUser(id: string, lockVersion: number) {
   return apiRequest<void>(`/users/${id}`, {

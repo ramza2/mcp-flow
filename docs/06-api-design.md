@@ -278,6 +278,7 @@ GET   /users
 POST  /users
 GET   /users/{user_id}
 PATCH /users/{user_id}
+POST  /users/{user_id}/password
 DELETE /users/{user_id}
 GET   /users/{user_id}/roles
 PUT   /users/{user_id}/roles
@@ -290,6 +291,19 @@ User / Role / Permission administration authz (OPS-USER-01):
 
 - `GET|POST|PATCH|DELETE /users…`, `GET|POST|PATCH|PUT /roles…`, `GET /permissions` require authenticated Session + CSRF (unsafe) **and** live ACTIVE User with live Role `code=ADMIN` (DB re-read). Non-admin → `403 FORBIDDEN`. No new Permission code / migration.
 - `GET /auth/permissions` remains available to all authenticated users and additionally returns `role_codes` (live Role codes) for ADMIN-menu UX.
+
+`POST /users` (OPS-USER-02):
+
+- Existing fields (`username`, `display_name`, `email`, `status`) remain required.
+- Optional `password` (Argon2id, length 8–1024) and optional `role_ids` are applied in the same TX as user insert.
+- Omitting `password` / `role_ids` preserves the previous metadata-only create contract.
+- Response never includes `password` or `password_hash`. Audit action `user.create` records only `password_set` / role count flags.
+
+`POST /users/{user_id}/password` (OPS-USER-02):
+
+- Admin password reset. Requires ADMIN + CSRF + `If-Match` / body `lock_version`.
+- Same TX: set Argon2id hash, bump `lock_version`, revoke all Sessions, audit `user.password_reset`.
+- Reuses ordered ADMIN locks / actor revalidation from OPS-USER-01. Password material is never returned.
 
 `DELETE /users/{user_id}`:
 
