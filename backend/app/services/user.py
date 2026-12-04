@@ -192,6 +192,11 @@ class UserService:
             await self._session.rollback()
             self._raise_version_conflict()
 
+        # Capture plain values before RETURNING mutates the identity-map row.
+        before_id = str(user.id)
+        before_username = user.username
+        before_lock_version = int(user.lock_version)
+
         try:
             encoded = self._hash_password_or_raise(password)
             updated = await self._users.set_password_hash(
@@ -212,14 +217,14 @@ class UserService:
                 resource_type="USER",
                 resource_id=str(user_id),
                 before_data={
-                    "id": str(user.id),
-                    "username": user.username,
-                    "lock_version": user.lock_version,
+                    "id": before_id,
+                    "username": before_username,
+                    "lock_version": before_lock_version,
                 },
                 after_data={
                     "id": str(updated.id),
                     "username": updated.username,
-                    "lock_version": updated.lock_version,
+                    "lock_version": int(updated.lock_version),
                 },
                 change_set={
                     "password_set": True,

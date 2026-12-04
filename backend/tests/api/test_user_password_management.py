@@ -150,6 +150,7 @@ async def test_admin_password_reset_revokes_sessions_and_audits(
     assert created.status_code == 201, created.text
     user = created.json()
     user_id = user["id"]
+    before_lock_version = int(user["lock_version"])
 
     transport = ASGITransport(app=db_app)
     async with AsyncClient(transport=transport, base_url="http://test") as login_client:
@@ -163,14 +164,14 @@ async def test_admin_password_reset_revokes_sessions_and_audits(
         new_password = "brand-new-password-99"
         reset = await db_client.post(
             f"{USERS}/{user_id}/password",
-            headers={"If-Match": str(user["lock_version"])},
-            json={"password": new_password, "lock_version": user["lock_version"]},
+            headers={"If-Match": str(before_lock_version)},
+            json={"password": new_password, "lock_version": before_lock_version},
         )
         assert reset.status_code == 200, reset.text
         reset_body = reset.json()
         assert "password" not in reset_body
         assert "password_hash" not in reset_body
-        assert reset_body["lock_version"] == user["lock_version"] + 1
+        assert reset_body["lock_version"] == before_lock_version + 1
 
         assert (await login_client.get(f"{AUTH}/session")).status_code == 401
         assert (
@@ -203,9 +204,12 @@ async def test_admin_password_reset_revokes_sessions_and_audits(
         change_set = audits[0].change_set or {}
         assert change_set.get("password_set") is True
         assert change_set.get("sessions_revoked", 0) >= 1
+        assert (audits[0].before_data or {}).get("lock_version") == before_lock_version
+        assert (audits[0].after_data or {}).get("lock_version") == before_lock_version + 1
         blob = str(audits[0].before_data) + str(audits[0].after_data) + str(change_set)
         assert new_password not in blob
         assert PASSWORD not in blob
+        assert "$argon2" not in blob.lower()
 
 
 @pytest.mark.asyncio
@@ -249,9 +253,7 @@ async def test_non_admin_cannot_create_or_reset_password(
         target_id = str(target.id)
         lock_version = int(target.lock_version)
 
-    forbidden_create = await authenticated_db_client.post(
-        USERS, json=_user_body(password=PASSWORD)
-    )
+    forbidden_create = await authenticated_db_client.post(USERS, json=_user_body(password=PASSWORD))
     assert forbidden_create.status_code == 403
 
     forbidden_reset = await authenticated_db_client.post(

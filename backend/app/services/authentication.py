@@ -101,15 +101,37 @@ class AuthenticationService:
         await self._session.commit()
 
     async def login(self, *, username: str, password: str) -> LoginResult:
+        """Authenticate and create a Session under a user row lock.
+
+        Holds ``FOR UPDATE`` from password/status re-check through Session
+        commit so concurrent password reset / soft-delete cannot interleave
+        a stale verification with a lasting Session, and login rehash cannot
+        overwrite a newer password_hash.
+        """
         if len(password) > MAX_PASSWORD_LENGTH:
             verify_with_dummy(password[:MAX_PASSWORD_LENGTH])
             await self._audit_login_failure(username=username)
             raise self._invalid_credentials()
 
-        user = await self._users.get_by_username(username)
+        # Lookup without lock first (missing users still pay Argon2 dummy cost).
+        found = await self._users.get_by_username(username)
+        if found is None:
+            verify_with_dummy(password)
+            await self._audit_login_failure(username=username)
+            raise self._invalid_credentials()
+
+        # Serialize verify → Session create/commit against reset/delete.
+        user = await self._users.lock_for_update(found.id)
+        if user is None:
+            # Soft-deleted (or vanished) between lookup and lock.
+            verify_with_dummy(password)
+            await self._audit_login_failure(username=username)
+            raise self._invalid_credentials()
+
         authenticated = False
         pending_rehash: str | None = None
-        if user is None or user.password_hash is None:
+        observed_lock_version = int(user.lock_version)
+        if user.password_hash is None:
             verify_with_dummy(password)
         else:
             authenticated = verify_password(password, user.password_hash)
@@ -117,12 +139,7 @@ class AuthenticationService:
                 # Defer rehash until success TX so failed auth leaves no mutation.
                 pending_rehash = hash_password(password)
 
-        if (
-            user is None
-            or user.password_hash is None
-            or not authenticated
-            or user.status != UserStatus.ACTIVE
-        ):
+        if user.password_hash is None or not authenticated or user.status != UserStatus.ACTIVE:
             await self._audit_login_failure(username=username)
             raise self._invalid_credentials()
 
@@ -131,7 +148,16 @@ class AuthenticationService:
         token_hash = sha256_hex(raw_token)
         expires_at = now + timedelta(seconds=int(self._settings.session_ttl_seconds))
         if pending_rehash is not None:
-            await self._users.set_password_hash(user.id, pending_rehash)
+            # CAS on lock_version: never overwrite a concurrent password reset.
+            rehashed = await self._users.set_password_hash(
+                user.id,
+                pending_rehash,
+                expected_lock_version=observed_lock_version,
+            )
+            if rehashed is None:
+                await self._audit_login_failure(username=username)
+                raise self._invalid_credentials()
+            user = rehashed
         session_row = await self._sessions.create(
             user_id=user.id,
             token_hash=token_hash,
@@ -148,7 +174,7 @@ class AuthenticationService:
             resource_id=str(user.id),
             occurred_at=now,
         )
-        # Session + last_login_at + AuditEvent commit atomically.
+        # Session + last_login_at + AuditEvent (+ optional rehash) commit atomically.
         await self._session.commit()
         await self._session.refresh(session_row)
         await self._session.refresh(user)
@@ -188,9 +214,7 @@ class AuthenticationService:
         await self._session.commit()
         return raw
 
-    async def require_csrf(
-        self, *, session_id: uuid.UUID, provided_token: str | None
-    ) -> None:
+    async def require_csrf(self, *, session_id: uuid.UUID, provided_token: str | None) -> None:
         if not provided_token:
             raise self._invalid_csrf()
         row = await self._sessions.get(session_id)

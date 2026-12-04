@@ -85,7 +85,7 @@ describe('Admin RBAC screens', () => {
 
   it('uses the actual user record and role assignment API, not mock users', async () => {
     renderUserDetail();
-    expect(await screen.findByText('operator@example.com')).toBeTruthy();
+    expect(await screen.findByDisplayValue('operator@example.com')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '역할 관리' }));
     fireEvent.click(await screen.findByRole('checkbox'));
     fireEvent.click(screen.getByRole('button', { name: '역할 저장' }));

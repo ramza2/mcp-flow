@@ -256,13 +256,26 @@ export default function Users() {
       </div>
       <Dialog
         open={createOpen}
-        onClose={() => { if (!createBusy) setCreateOpen(false); }}
+        onClose={() => {
+          if (createBusy) return;
+          setCreateOpen(false);
+          setCreateForm(emptyCreateForm());
+          setCreateError(null);
+        }}
         title="사용자 등록"
         description="초기 비밀번호와 역할을 함께 지정할 수 있습니다."
         size="md"
         footer={
           <>
-            <Button variant="outline" onClick={() => setCreateOpen(false)} disabled={createBusy}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                setCreateOpen(false);
+                setCreateForm(emptyCreateForm());
+                setCreateError(null);
+              }}
+              disabled={createBusy}
+            >
               취소
             </Button>
             <Button onClick={() => { void submitCreate(); }} loading={createBusy}>

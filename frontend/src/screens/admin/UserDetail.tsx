@@ -364,13 +364,28 @@ export default function UserDetail() {
       </div>
       <Dialog
         open={passwordOpen}
-        onClose={() => { if (!passwordBusy) setPasswordOpen(false); }}
+        onClose={() => {
+          if (passwordBusy) return;
+          setPasswordOpen(false);
+          setPassword('');
+          setPasswordConfirm('');
+          setPasswordError(null);
+        }}
         title="비밀번호 재설정"
         description="새 비밀번호로 변경하면 해당 사용자의 기존 세션이 모두 무효화됩니다."
         size="sm"
         footer={
           <>
-            <Button variant="outline" onClick={() => setPasswordOpen(false)} disabled={passwordBusy}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                setPasswordOpen(false);
+                setPassword('');
+                setPasswordConfirm('');
+                setPasswordError(null);
+              }}
+              disabled={passwordBusy}
+            >
               취소
             </Button>
             <Button onClick={() => { void submitPasswordReset(); }} loading={passwordBusy}>

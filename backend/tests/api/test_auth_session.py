@@ -39,9 +39,7 @@ async def _provision_user(
             status=status,
         )
         if password is not None:
-            await UserRepository(session).set_password_hash(
-                user.id, hash_password(password)
-            )
+            await UserRepository(session).set_password_hash(user.id, hash_password(password))
         await session.commit()
         await session.refresh(user)
         return {
@@ -172,14 +170,10 @@ async def test_session_csrf_logout_flow(
     assert no_csrf.status_code == 403
     assert no_csrf.json()["error"]["code"] == "AUTH_CSRF_INVALID"
 
-    stale = await db_client.post(
-        f"{AUTH}/logout", headers={"X-CSRF-Token": token_a}
-    )
+    stale = await db_client.post(f"{AUTH}/logout", headers={"X-CSRF-Token": token_a})
     assert stale.status_code == 403
 
-    ok = await db_client.post(
-        f"{AUTH}/logout", headers={"X-CSRF-Token": token_b}
-    )
+    ok = await db_client.post(f"{AUTH}/logout", headers={"X-CSRF-Token": token_b})
     assert ok.status_code == 204
 
     set_cookie = ok.headers.get_list("set-cookie") if hasattr(ok.headers, "get_list") else []
@@ -215,9 +209,7 @@ async def test_logout_clears_session_cookie_from_jar(
     assert csrf.status_code == 200
     token = csrf.json()["csrf_token"]
 
-    logout = await db_client.post(
-        f"{AUTH}/logout", headers={"X-CSRF-Token": token}
-    )
+    logout = await db_client.post(f"{AUTH}/logout", headers={"X-CSRF-Token": token})
     assert logout.status_code == 204
     set_cookie_values: list[str] = []
     if hasattr(logout.headers, "get_list"):
@@ -295,9 +287,7 @@ async def test_inactive_and_locked_invalidate_existing_session(
         from app.models.auth import User
 
         await session.execute(
-            update(User)
-            .where(User.id == uuid.UUID(user["id"]))
-            .values(status=UserStatus.INACTIVE)
+            update(User).where(User.id == uuid.UUID(user["id"])).values(status=UserStatus.INACTIVE)
         )
         await session.commit()
     assert (await db_client.get(f"{AUTH}/session")).status_code == 401
@@ -306,9 +296,7 @@ async def test_inactive_and_locked_invalidate_existing_session(
         from app.models.auth import User
 
         await session.execute(
-            update(User)
-            .where(User.id == uuid.UUID(user["id"]))
-            .values(status=UserStatus.ACTIVE)
+            update(User).where(User.id == uuid.UUID(user["id"])).values(status=UserStatus.ACTIVE)
         )
         await session.commit()
     # old session may still be valid cookie but user was inactive — need new login
@@ -321,9 +309,7 @@ async def test_inactive_and_locked_invalidate_existing_session(
         from app.models.auth import User
 
         await session.execute(
-            update(User)
-            .where(User.id == uuid.UUID(user["id"]))
-            .values(status=UserStatus.LOCKED)
+            update(User).where(User.id == uuid.UUID(user["id"])).values(status=UserStatus.LOCKED)
         )
         await session.commit()
     assert (await db_client.get(f"{AUTH}/session")).status_code == 401
@@ -339,9 +325,7 @@ async def test_password_rehash_on_login(
     weak_hash = weak.hash(PASSWORD)
     user = await _provision_user(db_session_factory, password=None)
     async with db_session_factory() as session:
-        await UserRepository(session).set_password_hash(
-            uuid.UUID(user["id"]), weak_hash
-        )
+        await UserRepository(session).set_password_hash(uuid.UUID(user["id"]), weak_hash)
         await session.commit()
 
     login = await db_client.post(
@@ -389,9 +373,7 @@ async def test_bootstrap_set_password_and_session_revoke(
         await UserRepository(session).set_password_hash(
             uuid.UUID(user["id"]), hash_password(new_password)
         )
-        revoked = await SessionRepository(session).revoke_all_for_user(
-            uuid.UUID(user["id"])
-        )
+        revoked = await SessionRepository(session).revoke_all_for_user(uuid.UUID(user["id"]))
         await session.commit()
         assert revoked >= 1
 
@@ -409,7 +391,8 @@ async def test_bootstrap_set_password_and_session_revoke(
         )
     ).status_code == 200
 
-    # password still not accepted on User create API (needs ADMIN + Session + CSRF)
+    # OPS-USER-02: optional password on POST /users is accepted (ADMIN+CSRF).
+    # CLI set-password path above remains the Session-revoke source of truth.
     from app.bootstrap.approval_policy_manage import ADMIN_ROLE_CODE
     from app.repositories.role import RoleRepository
     from app.schemas.auth import UserRoleReplaceRequest
@@ -435,18 +418,47 @@ async def test_bootstrap_set_password_and_session_revoke(
 
     csrf = await db_client.get(f"{AUTH}/csrf")
     assert csrf.status_code == 200
-    inject = await db_client.post(
+    csrf_token = csrf.json()["csrf_token"]
+    created_with_password = await db_client.post(
         USERS,
-        headers={"X-CSRF-Token": csrf.json()["csrf_token"]},
+        headers={"X-CSRF-Token": csrf_token},
         json={
             "username": f"u_{uuid.uuid4().hex[:6]}",
             "display_name": "x",
-            "email": "x@example.com",
+            "email": f"x_{uuid.uuid4().hex[:6]}@example.com",
             "status": "ACTIVE",
-            "password": "should-fail",
+            "password": "correct-horse-battery-staple",
         },
     )
-    assert inject.status_code == 422
+    assert created_with_password.status_code == 201, created_with_password.text
+    assert "password" not in created_with_password.json()
+    assert "password_hash" not in created_with_password.json()
+
+    too_short = await db_client.post(
+        USERS,
+        headers={"X-CSRF-Token": csrf_token},
+        json={
+            "username": f"u_{uuid.uuid4().hex[:6]}",
+            "display_name": "x",
+            "email": f"x_{uuid.uuid4().hex[:6]}@example.com",
+            "status": "ACTIVE",
+            "password": "short",
+        },
+    )
+    assert too_short.status_code == 422
+
+    hash_inject = await db_client.post(
+        USERS,
+        headers={"X-CSRF-Token": csrf_token},
+        json={
+            "username": f"u_{uuid.uuid4().hex[:6]}",
+            "display_name": "x",
+            "email": f"x_{uuid.uuid4().hex[:6]}@example.com",
+            "status": "ACTIVE",
+            "password_hash": "$argon2id$fake",
+        },
+    )
+    assert hash_inject.status_code == 422
     assert bootstrap_mod.MIN_PASSWORD_LENGTH == 8
 
 
