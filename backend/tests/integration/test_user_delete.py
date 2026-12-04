@@ -373,16 +373,19 @@ async def test_pg_self_delete_and_version_conflict(
 
         target_live = await UserRepository(session).get(target.id)
         assert target_live is not None
+        # Capture a plain int before update — returning ORM rows mutate the
+        # identity-map instance under expire_on_commit=False.
+        stale_lock_version = int(target_live.lock_version)
         await UserService(session).update(
             target.id,
             UserUpdate(display_name="renamed"),
             actor_id=actor.id,
-            expected_lock_version=target_live.lock_version,
+            expected_lock_version=stale_lock_version,
         )
         with pytest.raises(Exception) as conflict:
             await UserService(session).delete(
                 target.id,
                 actor_id=actor.id,
-                expected_lock_version=target_live.lock_version,
+                expected_lock_version=stale_lock_version,
             )
         assert getattr(conflict.value, "code", None) == "RESOURCE_VERSION_CONFLICT"
