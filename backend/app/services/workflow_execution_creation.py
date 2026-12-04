@@ -418,6 +418,12 @@ class WorkflowExecutionCreationService:
         preloaded_input_snapshot: dict[str, Any] | None = None,
         require_current_version: bool = True,
     ) -> dict[str, Any]:
+        from app.services.admin_authz import AdminAuthorization
+
+        # Hold FOR SHARE through materialize/commit so soft-delete cannot race
+        # between auth preflight and Execution insert.
+        await AdminAuthorization(self._session).lock_user_for_ownership(requester_id)
+
         owned = await self._resolve_owned_version(workflow_id, version_id)
         workflow = owned["workflow"]
         version = owned["version"]

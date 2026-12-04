@@ -8,9 +8,13 @@ export function buildAuthContext(
   overrides: Partial<AuthContextValue> = {},
 ): AuthContextValue {
   const permissions = overrides.permissions ?? [];
+  const roleCodes = overrides.roleCodes ?? [];
   const hasPermission =
     overrides.hasPermission ??
     ((permission: Permission) => checkPermission(permission, permissions));
+  const isAdmin =
+    overrides.isAdmin ??
+    (() => roleCodes.includes('ADMIN'));
 
   return {
     status: 'authenticated',
@@ -23,6 +27,8 @@ export function buildAuthContext(
     clearSessionLocal: vi.fn(),
     ...overrides,
     permissions,
+    roleCodes,
     hasPermission,
+    isAdmin,
   };
 }

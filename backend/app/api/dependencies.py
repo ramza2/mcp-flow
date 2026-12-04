@@ -127,3 +127,23 @@ async def require_authenticated_api_request(
         settings=settings,
     )
     return principal
+
+
+async def require_admin_principal(
+    principal: CurrentPrincipalDep,
+    session: DbSessionDep,
+) -> CurrentPrincipal:
+    """Require live ACTIVE User with live Role ``ADMIN`` (OPS-USER-01).
+
+    Applied to /users, /roles, /permissions administration routers.
+    Does not invent Permission codes. Re-reads membership from DB.
+    """
+    from app.services.admin_authz import AdminAuthorization
+
+    await AdminAuthorization(session).require_admin(principal.user_id)
+    return principal
+
+
+AdminPrincipalDep = Annotated[
+    CurrentPrincipal, Depends(require_admin_principal)
+]

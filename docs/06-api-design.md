@@ -278,12 +278,27 @@ GET   /users
 POST  /users
 GET   /users/{user_id}
 PATCH /users/{user_id}
+DELETE /users/{user_id}
 GET   /users/{user_id}/roles
 PUT   /users/{user_id}/roles
 GET   /users/{user_id}/resource-grants
 POST  /users/{user_id}/resource-grants
 DELETE /users/{user_id}/resource-grants/{grant_id}
 ```
+
+User / Role / Permission administration authz (OPS-USER-01):
+
+- `GET|POST|PATCH|DELETE /users…`, `GET|POST|PATCH|PUT /roles…`, `GET /permissions` require authenticated Session + CSRF (unsafe) **and** live ACTIVE User with live Role `code=ADMIN` (DB re-read). Non-admin → `403 FORBIDDEN`. No new Permission code / migration.
+- `GET /auth/permissions` remains available to all authenticated users and additionally returns `role_codes` (live Role codes) for ADMIN-menu UX.
+
+`DELETE /users/{user_id}`:
+
+- Soft delete (`deleted_at`). Requires `If-Match: lock_version`.
+- Blocks self-delete (`409 USER_SELF_DELETE_FORBIDDEN`).
+- Last ACTIVE ADMIN protection (`409 USER_LAST_ADMIN_PROTECTED`) also applies to status changes that leave ACTIVE and to ADMIN Role revocation on `PUT /users/{id}/roles`, with ordered ADMIN row locks and post-lock actor revalidation.
+- Blocks when operational dependencies remain (`409 USER_HAS_DEPENDENCIES`) with stable `details[]` of `{dependency, count}` for `AGENT` / `WORKFLOW` / `SCHEDULE` / `ACTIVE_EXECUTION`. No cascade delete.
+- Same TX: revoke Sessions, clear `user_roles`, delete direct User ResourceGrants, set `deleted_at`, append Audit action `user.delete`.
+- Preserves Execution / Approval / Audit history. Soft-deleted username cannot be reused; email reuse follows the existing contract.
 
 ### Role/Permission
 

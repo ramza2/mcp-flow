@@ -291,6 +291,11 @@ class ManualToolTestCreationService:
         requester_id: uuid.UUID,
         arguments: dict[str, Any],
     ) -> dict[str, Any]:
+        from app.services.admin_authz import AdminAuthorization
+
+        # Serialize requester soft-delete against Manual Tool Test Execution create.
+        await AdminAuthorization(self._session).lock_user_for_ownership(requester_id)
+
         tool = await self._tools.get(tool_id)
         if tool is None or tool.deleted_at is not None:
             raise AppError(

@@ -4,11 +4,14 @@ import { MemoryRouter, Route, Routes } from 'react-router';
 import Roles from '../Roles';
 import UserDetail from '../UserDetail';
 import {
-  getRole, getUser, listPermissions, listRolePermissions, listRoles,
+  deleteUser, getRole, getUser, listPermissions, listRolePermissions, listRoles,
   listUserRoles, replaceRolePermissions, replaceUserRoles,
 } from '../../../api/administration';
+import { AuthContext } from '../../../auth/AuthProvider';
+import { buildAuthContext } from '../../../../tests/fixtures/auth-context';
 
 vi.mock('../../../api/administration', () => ({
+  deleteUser: vi.fn(),
   getRole: vi.fn(),
   getUser: vi.fn(),
   listPermissions: vi.fn(),
@@ -47,7 +50,28 @@ beforeEach(() => {
   vi.mocked(listUserRoles).mockResolvedValue([]);
   vi.mocked(replaceRolePermissions).mockResolvedValue([permission]);
   vi.mocked(replaceUserRoles).mockResolvedValue([role]);
+  vi.mocked(deleteUser).mockResolvedValue(undefined);
 });
+
+function renderUserDetail(userId = 'user-1', authUserId = 'admin-1') {
+  const auth = buildAuthContext({
+    roleCodes: ['ADMIN'],
+    user: {
+      id: authUserId,
+      username: 'admin',
+      display_name: 'Admin',
+      email: 'admin@example.com',
+      status: 'ACTIVE',
+    },
+  });
+  return render(
+    <AuthContext.Provider value={auth}>
+      <MemoryRouter initialEntries={[`/admin/users/${userId}`]}>
+        <Routes><Route path="/admin/users/:userId" element={<UserDetail />} /></Routes>
+      </MemoryRouter>
+    </AuthContext.Provider>,
+  );
+}
 
 describe('Admin RBAC screens', () => {
   it('loads actual permission catalog and saves an exact selection with lock_version', async () => {
@@ -60,11 +84,7 @@ describe('Admin RBAC screens', () => {
   });
 
   it('uses the actual user record and role assignment API, not mock users', async () => {
-    render(
-      <MemoryRouter initialEntries={['/admin/users/user-1']}>
-        <Routes><Route path="/admin/users/:userId" element={<UserDetail />} /></Routes>
-      </MemoryRouter>,
-    );
+    renderUserDetail();
     expect(await screen.findByText('operator@example.com')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '역할 관리' }));
     fireEvent.click(await screen.findByRole('checkbox'));
@@ -72,5 +92,43 @@ describe('Admin RBAC screens', () => {
     await waitFor(() => expect(replaceUserRoles).toHaveBeenCalledWith('user-1', ['role-1'], 8));
     fireEvent.click(screen.getByRole('button', { name: '도구·Workflow 접근 권한' }));
     expect(screen.getByTestId('grant-editor').textContent).toContain('user:user-1');
+  });
+
+  it('confirms soft-delete with If-Match lock_version and leaves after success', async () => {
+    renderUserDetail();
+    fireEvent.click(await screen.findByRole('button', { name: '삭제' }));
+    const confirmButtons = screen.getAllByRole('button', { name: '삭제' });
+    fireEvent.click(confirmButtons[confirmButtons.length - 1]!);
+    await waitFor(() => expect(deleteUser).toHaveBeenCalledWith('user-1', 8));
+  });
+
+  it('disables self-delete on the current session user', async () => {
+    renderUserDetail('user-1', 'user-1');
+    const deleteButton = await screen.findByRole('button', { name: '삭제' });
+    expect((deleteButton as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText(/자기 자신은 삭제할 수 없습니다/)).toBeTruthy();
+  });
+
+  it('hides delete for non-ADMIN actors', async () => {
+    const auth = buildAuthContext({
+      roleCodes: [],
+      user: {
+        id: 'admin-1',
+        username: 'operator',
+        display_name: 'Operator',
+        email: 'ops@example.com',
+        status: 'ACTIVE',
+      },
+    });
+    render(
+      <AuthContext.Provider value={auth}>
+        <MemoryRouter initialEntries={['/admin/users/user-1']}>
+          <Routes><Route path="/admin/users/:userId" element={<UserDetail />} /></Routes>
+        </MemoryRouter>
+      </AuthContext.Provider>,
+    );
+    const deleteButton = await screen.findByRole('button', { name: '삭제' });
+    expect((deleteButton as HTMLButtonElement).disabled).toBe(true);
+    expect((deleteButton as HTMLButtonElement).title).toContain('ADMIN');
   });
 });

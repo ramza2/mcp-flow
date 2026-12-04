@@ -9,7 +9,7 @@ import uuid
 import pytest
 from alembic import command
 from alembic.config import Config
-from app.domain.enums import AgentStatus, AgentVisibility
+from app.domain.enums import AgentStatus, AgentVisibility, UserStatus
 from app.repositories.agent import AgentRepository
 from app.repositories.agent_tool_grant import AgentToolGrantRepository
 from app.repositories.agent_version import AgentVersionRepository
@@ -24,12 +24,28 @@ from app.schemas.agent import (
     AgentVersionCreate,
     SelectionSettings,
 )
+from app.schemas.auth import UserCreate
 from app.services.agent import AgentService
 from app.services.agent_content import agent_version_content_hash
 from app.services.agent_version import AgentVersionService, canonical_grant_fingerprint
+from app.services.user import UserService
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+async def _seed_owner(session: AsyncSession) -> uuid.UUID:
+    """Seed a live ACTIVE user required by AgentService.create ownership lock."""
+    suffix = uuid.uuid4().hex[:8]
+    user = await UserService(session).create(
+        UserCreate(
+            username=f"owner-{suffix}",
+            display_name=f"Owner {suffix}",
+            email=f"owner-{suffix}@example.com",
+            status=UserStatus.ACTIVE,
+        )
+    )
+    return user.id
 
 
 async def _seed_llm_profile(session: AsyncSession) -> uuid.UUID:
@@ -218,7 +234,7 @@ async def test_agent_patch_cas(
     integration_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     async with integration_session_factory() as session:
-        owner_id = uuid.uuid4()
+        owner_id = await _seed_owner(session)
         agent = await AgentService(session).create(
             AgentCreate(name="CAS Agent", visibility=AgentVisibility.PRIVATE),
             owner_id=owner_id,
@@ -260,9 +276,8 @@ async def test_concurrent_version_create(
     integration_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     async with integration_session_factory() as session:
-        agent = await AgentService(session).create(
-            AgentCreate(name="VerRace"), owner_id=uuid.uuid4()
-        )
+        owner_id = await _seed_owner(session)
+        agent = await AgentService(session).create(AgentCreate(name="VerRace"), owner_id=owner_id)
         agent_id = agent.id
 
     async def _create(summary: str) -> int | str:
@@ -302,7 +317,8 @@ async def test_concurrent_publish(
     async with integration_session_factory() as session:
         service = AgentService(session)
         version_service = AgentVersionService(session)
-        agent = await service.create(AgentCreate(name="PubRace"), owner_id=uuid.uuid4())
+        owner_id = await _seed_owner(session)
+        agent = await service.create(AgentCreate(name="PubRace"), owner_id=owner_id)
         agent_id = agent.id
         profile_id = await _seed_llm_profile(session)
         v2 = await version_service.create_version(
@@ -431,8 +447,9 @@ async def test_clone_holds_source_lock_before_grant_replace(
     new_fp = canonical_grant_fingerprint(new_items)
 
     async with integration_session_factory() as session:
+        owner_id = await _seed_owner(session)
         agent = await AgentService(session).create(
-            AgentCreate(name="CloneLockA"), owner_id=uuid.uuid4()
+            AgentCreate(name="CloneLockA"), owner_id=owner_id
         )
         agent_id = agent.id
         source = await AgentVersionService(session).create_version(
@@ -442,9 +459,7 @@ async def test_clone_holds_source_lock_before_grant_replace(
         await AgentVersionService(session).replace_grants(
             agent_id,
             source_id,
-            AgentToolGrantPut(
-                items=[AgentToolGrantItem(**item) for item in old_items]
-            ),
+            AgentToolGrantPut(items=[AgentToolGrantItem(**item) for item in old_items]),
         )
 
     clone_ready = asyncio.Event()
@@ -495,9 +510,7 @@ async def test_clone_holds_source_lock_before_grant_replace(
         await clone_ready.wait()
         # Contending replace blocks on source FOR UPDATE until clone commits.
         task = asyncio.create_task(
-            _replace_grants_service(
-                integration_session_factory, agent_id, source_id, new_items
-            )
+            _replace_grants_service(integration_session_factory, agent_id, source_id, new_items)
         )
         await asyncio.sleep(0.1)
         assert not task.done()
@@ -557,8 +570,9 @@ async def test_grant_replace_holds_source_lock_before_clone(
     new_fp = canonical_grant_fingerprint(new_items)
 
     async with integration_session_factory() as session:
+        owner_id = await _seed_owner(session)
         agent = await AgentService(session).create(
-            AgentCreate(name="CloneLockB"), owner_id=uuid.uuid4()
+            AgentCreate(name="CloneLockB"), owner_id=owner_id
         )
         agent_id = agent.id
         source = await AgentVersionService(session).create_version(
@@ -568,9 +582,7 @@ async def test_grant_replace_holds_source_lock_before_clone(
         await AgentVersionService(session).replace_grants(
             agent_id,
             source_id,
-            AgentToolGrantPut(
-                items=[AgentToolGrantItem(**item) for item in old_items]
-            ),
+            AgentToolGrantPut(items=[AgentToolGrantItem(**item) for item in old_items]),
         )
 
     replace_ready = asyncio.Event()
@@ -595,9 +607,7 @@ async def test_grant_replace_holds_source_lock_before_clone(
     async def clone_side() -> uuid.UUID:
         await replace_ready.wait()
         task = asyncio.create_task(
-            _clone_from_source_service(
-                integration_session_factory, agent_id, source_id
-            )
+            _clone_from_source_service(integration_session_factory, agent_id, source_id)
         )
         await asyncio.sleep(0.1)
         assert not task.done()

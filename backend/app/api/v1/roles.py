@@ -5,9 +5,9 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Header, Query, Response, status
+from fastapi import APIRouter, Depends, Header, Query, Response, status
 
-from app.api.dependencies import DbSessionDep
+from app.api.dependencies import AdminPrincipalDep, DbSessionDep, require_admin_principal
 from app.core.errors import AppError
 from app.schemas.auth import (
     PermissionResponse,
@@ -23,7 +23,11 @@ from app.schemas.auth import (
 from app.services.authorization import ResourceGrantService
 from app.services.role import RoleService
 
-router = APIRouter(prefix="/roles", tags=["roles"])
+router = APIRouter(
+    prefix="/roles",
+    tags=["roles"],
+    dependencies=[Depends(require_admin_principal)],
+)
 
 
 def _parse_if_match(if_match: str | None) -> int | None:
@@ -105,8 +109,12 @@ async def list_roles(
 
 
 @router.post("", response_model=RoleResponse, status_code=status.HTTP_201_CREATED)
-async def create_role(session: DbSessionDep, body: RoleCreate) -> RoleResponse:
-    role = await RoleService(session).create(body)
+async def create_role(
+    session: DbSessionDep,
+    principal: AdminPrincipalDep,
+    body: RoleCreate,
+) -> RoleResponse:
+    role = await RoleService(session).create(body, actor_id=principal.user_id)
     return RoleResponse.model_validate(role)
 
 
@@ -119,6 +127,7 @@ async def get_role(session: DbSessionDep, role_id: uuid.UUID) -> RoleResponse:
 @router.patch("/{role_id}", response_model=RoleResponse)
 async def patch_role(
     session: DbSessionDep,
+    principal: AdminPrincipalDep,
     role_id: uuid.UUID,
     body: RoleUpdate,
     if_match: Annotated[str | None, Header(alias="If-Match")] = None,
@@ -127,7 +136,10 @@ async def patch_role(
         if_match=if_match, body_lock_version=body.lock_version
     )
     role = await RoleService(session).update(
-        role_id, body, expected_lock_version=expected
+        role_id,
+        body,
+        actor_id=principal.user_id,
+        expected_lock_version=expected,
     )
     return RoleResponse.model_validate(role)
 
@@ -143,13 +155,17 @@ async def list_role_permissions(
 @router.put("/{role_id}/permissions", response_model=list[PermissionResponse])
 async def replace_role_permissions(
     session: DbSessionDep,
+    principal: AdminPrincipalDep,
     role_id: uuid.UUID,
     body: RolePermissionReplaceRequest,
     if_match: Annotated[str | None, Header(alias="If-Match")] = None,
 ) -> list[PermissionResponse]:
     expected = _require_if_match(if_match)
     permissions = await RoleService(session).replace_permissions(
-        role_id, body, expected_lock_version=expected
+        role_id,
+        body,
+        actor_id=principal.user_id,
+        expected_lock_version=expected,
     )
     return [PermissionResponse.model_validate(item) for item in permissions]
 
@@ -181,9 +197,14 @@ async def list_role_resource_grants(
     status_code=status.HTTP_201_CREATED,
 )
 async def create_role_resource_grant(
-    session: DbSessionDep, role_id: uuid.UUID, body: ResourceGrantCreate
+    session: DbSessionDep,
+    principal: AdminPrincipalDep,
+    role_id: uuid.UUID,
+    body: ResourceGrantCreate,
 ) -> ResourceGrantResponse:
-    grant = await ResourceGrantService(session).create_for_role(role_id, body)
+    grant = await ResourceGrantService(session).create_for_role(
+        role_id, body, actor_id=principal.user_id
+    )
     return ResourceGrantResponse.model_validate(grant)
 
 
@@ -193,7 +214,12 @@ async def create_role_resource_grant(
     response_class=Response,
 )
 async def delete_role_resource_grant(
-    session: DbSessionDep, role_id: uuid.UUID, grant_id: uuid.UUID
+    session: DbSessionDep,
+    principal: AdminPrincipalDep,
+    role_id: uuid.UUID,
+    grant_id: uuid.UUID,
 ) -> Response:
-    await ResourceGrantService(session).delete_for_role(role_id, grant_id)
+    await ResourceGrantService(session).delete_for_role(
+        role_id, grant_id, actor_id=principal.user_id
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -23,13 +23,15 @@ interface NavItem {
    * Frontend PermissionGate is UX only. Backend authorization remains authoritative.
    */
   permission?: Permission;
+  /** Require live ADMIN Role membership (OPS-USER-01). Not a Permission code. */
+  requireAdmin?: boolean;
 }
 
 /**
  * RBAC-UX01 formal mapping. Gaps (ungated, prior visibility preserved):
  * - /workflows — no workflow.read (only workflow.execute)
- * - /admin/users, /admin/roles, /admin/model-profiles, /admin/jobs, /admin/settings
- *   — no admin.* / user.manage bootstrap codes
+ * - /admin/model-profiles, /admin/jobs, /admin/settings — no admin.* bootstrap codes
+ * - /admin/users, /admin/roles — gated by live ADMIN Role (OPS-USER-01)
  * - /run (에이전트 실행) — no dedicated agent.execute UX code beyond grants
  */
 const navConfig: NavItem[] = [
@@ -68,9 +70,9 @@ const navConfig: NavItem[] = [
     label: '시스템 관리',
     icon: <Shield size={16} />,
     children: [
-      // Gaps: users/roles/model-profiles/jobs/settings — no formal admin.* codes
-      { label: '사용자 관리', path: '/admin/users', icon: <Users size={14} /> },
-      { label: '역할 및 권한', path: '/admin/roles', icon: <Shield size={14} /> },
+      // Gaps: model-profiles/jobs/settings — no formal admin.* codes
+      { label: '사용자 관리', path: '/admin/users', icon: <Users size={14} />, requireAdmin: true },
+      { label: '역할 및 권한', path: '/admin/roles', icon: <Shield size={14} />, requireAdmin: true },
       { label: '승인 정책', path: '/admin/approval-policies', icon: <CheckSquare size={14} />, permission: 'approval.policy.manage' },
       { label: '모델 설정', path: '/admin/model-profiles', icon: <Bot size={14} /> },
       { label: '감사 기록', path: '/admin/audit-logs', icon: <ScrollText size={14} />, permission: 'audit.read' },
@@ -80,10 +82,15 @@ const navConfig: NavItem[] = [
   },
 ];
 
-function navItemAllowed(item: NavItem, permissions: readonly string[]): boolean {
+function navItemAllowed(
+  item: NavItem,
+  permissions: readonly string[],
+  isAdminUser: boolean,
+): boolean {
   if (item.children?.length) {
-    return item.children.some(child => navItemAllowed(child, permissions));
+    return item.children.some(child => navItemAllowed(child, permissions, isAdminUser));
   }
+  if (item.requireAdmin && !isAdminUser) return false;
   if (!item.permission) return true;
   return hasPermission(item.permission, permissions);
 }
@@ -93,11 +100,13 @@ function NavSection({
   collapsed,
   level = 0,
   permissions,
+  isAdminUser,
 }: {
   item: NavItem;
   collapsed: boolean;
   level?: number;
   permissions: readonly string[];
+  isAdminUser: boolean;
 }) {
   const location = useLocation();
   const [open, setOpen] = useState(() => {
@@ -105,7 +114,7 @@ function NavSection({
     return item.children.some(c => c.path && location.pathname.startsWith(c.path));
   });
 
-  if (!navItemAllowed(item, permissions)) {
+  if (!navItemAllowed(item, permissions, isAdminUser)) {
     return null;
   }
 
@@ -137,7 +146,9 @@ function NavSection({
     );
   }
 
-  const visibleChildren = (item.children ?? []).filter(c => navItemAllowed(c, permissions));
+  const visibleChildren = (item.children ?? []).filter(c =>
+    navItemAllowed(c, permissions, isAdminUser),
+  );
   if (visibleChildren.length === 0) {
     return null;
   }
@@ -169,6 +180,7 @@ function NavSection({
               collapsed={collapsed}
               level={level + 1}
               permissions={permissions}
+              isAdminUser={isAdminUser}
             />
           ))}
         </div>
@@ -188,11 +200,12 @@ export default function AppShell() {
   const [logoutError, setLogoutError] = useState('');
   const [logoutLoading, setLogoutLoading] = useState(false);
   const navigate = useNavigate();
-  const { user, logout, permissions } = useAuth();
+  const { user, logout, permissions, isAdmin } = useAuth();
+  const isAdminUser = isAdmin();
 
   const visibleNav = useMemo(
-    () => navConfig.filter(item => navItemAllowed(item, permissions)),
-    [permissions],
+    () => navConfig.filter(item => navItemAllowed(item, permissions, isAdminUser)),
+    [permissions, isAdminUser],
   );
 
   const handleLogout = async () => {
@@ -245,6 +258,7 @@ export default function AppShell() {
               item={item}
               collapsed={collapsed}
               permissions={permissions}
+              isAdminUser={isAdminUser}
             />
           ))}
         </nav>

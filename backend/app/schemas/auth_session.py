@@ -57,8 +57,12 @@ class EffectivePermissionsResponse(BaseModel):
 
     Reuses AuthorizationResolver.get_effective_permission_codes.
     UX-only surface for PermissionGate / menu; Backend remains authoritative.
+
+    ``role_codes`` lists live Role codes for ADMIN-menu UX (OPS-USER-01).
+    Not a new Permission catalog entry.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     permission_codes: list[str] = Field(default_factory=list)
+    role_codes: list[str] = Field(default_factory=list)

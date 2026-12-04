@@ -107,9 +107,20 @@ class ResourceGrantService:
         return await self._grants.list_for_role(role_id, page=page, page_size=page_size)
 
     async def create_for_user(
-        self, user_id: uuid.UUID, data: ResourceGrantCreate
+        self,
+        user_id: uuid.UUID,
+        data: ResourceGrantCreate,
+        *,
+        actor_id: uuid.UUID | None = None,
     ) -> ResourceGrant:
-        await self._require_user(user_id)
+        from app.services.admin_authz import AdminAuthorization
+
+        admin = AdminAuthorization(self._session)
+        # ADMIN row locks first (deadlock-safe vs User soft-delete), then target.
+        if actor_id is not None:
+            await admin.begin_admin_write(actor_id)
+        # Live-row FOR SHARE: blocks deleted users; keeps INACTIVE grant contract.
+        await admin.lock_user_for_live_row(user_id)
         await self._assert_resource_exists(data.resource_type, data.resource_id)
         try:
             grant = await self._grants.create(
@@ -130,8 +141,16 @@ class ResourceGrantService:
             ) from exc
 
     async def create_for_role(
-        self, role_id: uuid.UUID, data: ResourceGrantCreate
+        self,
+        role_id: uuid.UUID,
+        data: ResourceGrantCreate,
+        *,
+        actor_id: uuid.UUID | None = None,
     ) -> ResourceGrant:
+        from app.services.admin_authz import AdminAuthorization
+
+        if actor_id is not None:
+            await AdminAuthorization(self._session).begin_admin_write(actor_id)
         await self._require_role(role_id)
         await self._assert_resource_exists(data.resource_type, data.resource_id)
         try:
@@ -152,7 +171,17 @@ class ResourceGrantService:
                 status_code=status.HTTP_409_CONFLICT,
             ) from exc
 
-    async def delete_for_user(self, user_id: uuid.UUID, grant_id: uuid.UUID) -> None:
+    async def delete_for_user(
+        self,
+        user_id: uuid.UUID,
+        grant_id: uuid.UUID,
+        *,
+        actor_id: uuid.UUID | None = None,
+    ) -> None:
+        from app.services.admin_authz import AdminAuthorization
+
+        if actor_id is not None:
+            await AdminAuthorization(self._session).begin_admin_write(actor_id)
         await self._require_user(user_id)
         grant = await self._grants.get_for_user(user_id, grant_id)
         if grant is None:
@@ -164,7 +193,17 @@ class ResourceGrantService:
         await self._grants.delete(grant)
         await self._session.commit()
 
-    async def delete_for_role(self, role_id: uuid.UUID, grant_id: uuid.UUID) -> None:
+    async def delete_for_role(
+        self,
+        role_id: uuid.UUID,
+        grant_id: uuid.UUID,
+        *,
+        actor_id: uuid.UUID | None = None,
+    ) -> None:
+        from app.services.admin_authz import AdminAuthorization
+
+        if actor_id is not None:
+            await AdminAuthorization(self._session).begin_admin_write(actor_id)
         await self._require_role(role_id)
         grant = await self._grants.get_for_role(role_id, grant_id)
         if grant is None:
@@ -198,6 +237,14 @@ class AuthorizationResolver:
             for permission in await self._role_permissions.list_permissions(role_id):
                 codes.add(permission.code)
         return codes
+
+    async def get_effective_role_codes(self, user_id: uuid.UUID) -> set[str]:
+        """Live Role codes for an ACTIVE live user (empty otherwise)."""
+        user = await self._users.get(user_id)
+        if user is None or user.status != UserStatus.ACTIVE:
+            return set()
+        roles = await self._user_roles.list_roles(user_id)
+        return {role.code for role in roles}
 
     async def has_permission(self, user_id: uuid.UUID, permission_code: str) -> bool:
         codes = await self.get_effective_permission_codes(user_id)
