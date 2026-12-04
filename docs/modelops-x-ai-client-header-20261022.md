@@ -38,3 +38,12 @@
 ## 현재 VLM 연계 범위
 
 MCPFlow의 현재 모델 제공자 모듈에는 이미지 입력을 받는 별도의 VLM 전용 기능이 없습니다. 등록된 모델명을 qwen25-vl로 지정한 **텍스트/JSON Chat 호출**은 공통 어댑터를 사용하므로 헤더가 전달됩니다. 향후 이미지 기반 VLM 요청을 추가하는 경우에도 이 공통 모델 제공자 계층을 통해 호출하도록 구성해야 합니다. 멀티모달 메시지 전송을 이번 헤더 작업에서 신규 구현하거나 테스트 완료로 주장하지 않습니다.
+
+## SEC-02B1-F2 — Gateway Bearer 인증 호환성
+
+- 신규 `MODELOPS_API_KEY`는 기본 미설정이다. 실제 값은 승인 후 운영 환경에서만 주입하며 Git, API 응답, 로그, DB Model Profile에 저장하지 않는다.
+- API, Worker, Agent Schedule Planner의 세 AI 호출 프로세스만 Compose에서 전달한다. 기존 X-AI-Client 설정과 기타 서비스는 그대로 유지한다.
+- 설정된 Base URL과 정규화한 실제 요청 URL 모두 정확한 HTTPS Gateway Origin(기본 포트 또는 443)이어야 전용 Key 및 식별 헤더를 사용한다. 다른 Provider의 기존 Secret 기반 인증은 유지한다. Gateway Key를 다른 Origin의 Profile 인증으로 재사용하거나 서로 다른 Gateway 인증 값이 충돌하면 비재시도 AUTH 오류로 거부한다.
+- 명시된 Secret ID 해석 실패는 기존 CREDENTIAL_UNAVAILABLE로 유지한다. 환경변수 Key로 우회하지 않는다. 기존 Secret Store/권한/Model Profile 계약은 변경하지 않는다.
+- 공통 Adapter의 네 호출(LLM JSON, Embedding, LLM models 조회, Embedding 연결 점검) 모두 Redirect를 추적하지 않고 비-2xx를 실패로 처리한다. 주입 HTTP Client의 기본 Authorization/식별 헤더 및 인증 설정으로 명시적 정책을 우회하지 않는다. 401/403은 기존 비재시도 AUTH, 5xx는 기존 재시도 가능 HTTP 분류를 유지한다. 오류 메시지에 응답 원문 및 원본 예외 체인을 포함하지 않는다.
+- 활성화 전 운영 서비스별 Profile의 Secret 참조와 상위 재시도/스케줄 정책을 확인한다. 기존 Agent/Execution/Tool 인증 및 승인 계약은 변경하지 않는다. 실제 Key 발급·운영 적용·OBSERVE/ENFORCE 전환은 별도 승인 대상이다.
