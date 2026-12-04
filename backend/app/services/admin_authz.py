@@ -82,6 +82,7 @@ class AdminAuthorization:
                     )
                     .order_by(User.id.asc())
                     .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
             )
             .scalars()
@@ -111,6 +112,7 @@ class AdminAuthorization:
                 User.deleted_at.is_(None),
             )
             .with_for_update(read=True)
+            .execution_options(populate_existing=True)
         )
         user = result.scalar_one_or_none()
         if user is None:
@@ -136,6 +138,7 @@ class AdminAuthorization:
                 User.status == UserStatus.ACTIVE.value,
             )
             .with_for_update(read=True)
+            .execution_options(populate_existing=True)
         )
         user = result.scalar_one_or_none()
         if user is None:

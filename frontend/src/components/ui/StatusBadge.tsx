@@ -46,6 +46,7 @@ const STATUS_MAP: Record<string, { category: StatusCategory; label: string }> = 
   ENQUEUED: { category: 'processing', label: '대기열 등록' },
   SKIPPED: { category: 'disabled', label: '건너뜀' },
   INACTIVE: { category: 'disabled', label: '비활성' },
+  LOCKED: { category: 'warning', label: '잠금' },
   CANCELLED: { category: 'disabled', label: '취소됨' },
   EXPIRED: { category: 'disabled', label: '만료됨' },
   ARCHIVED: { category: 'disabled', label: '보관됨' },

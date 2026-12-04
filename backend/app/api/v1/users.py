@@ -21,6 +21,7 @@ from app.schemas.auth import (
     RoleResponse,
     UserCreate,
     UserListResponse,
+    UserPasswordResetRequest,
     UserResponse,
     UserRoleReplaceRequest,
     UserUpdate,
@@ -154,6 +155,32 @@ async def patch_user(
     return UserResponse.model_validate(user)
 
 
+@router.post("/{user_id}/password", response_model=UserResponse)
+async def reset_user_password(
+    session: DbSessionDep,
+    principal: AdminPrincipalDep,
+    user_id: uuid.UUID,
+    body: UserPasswordResetRequest,
+    if_match: Annotated[str | None, Header(alias="If-Match")] = None,
+) -> UserResponse:
+    """Admin password reset (OPS-USER-02).
+
+    Requires ADMIN + CSRF + If-Match. Same TX: Argon2id hash, bump
+    ``lock_version``, revoke Sessions, audit ``user.password_reset``.
+    Password / hash are never returned.
+    """
+    expected = _resolve_expected_lock_version(
+        if_match=if_match, body_lock_version=body.lock_version
+    )
+    user = await UserService(session).reset_password(
+        user_id,
+        password=body.password,
+        actor_id=principal.user_id,
+        expected_lock_version=expected,
+    )
+    return UserResponse.model_validate(user)
+
+
 @router.delete(
     "/{user_id}",
     status_code=status.HTTP_204_NO_CONTENT,
@@ -181,9 +208,7 @@ async def delete_user(
 
 
 @router.get("/{user_id}/roles", response_model=list[RoleResponse])
-async def list_user_roles(
-    session: DbSessionDep, user_id: uuid.UUID
-) -> list[RoleResponse]:
+async def list_user_roles(session: DbSessionDep, user_id: uuid.UUID) -> list[RoleResponse]:
     roles = await UserService(session).list_roles(user_id)
     return [RoleResponse.model_validate(role) for role in roles]
 
@@ -206,9 +231,7 @@ async def replace_user_roles(
     return [RoleResponse.model_validate(role) for role in roles]
 
 
-@router.get(
-    "/{user_id}/resource-grants", response_model=ResourceGrantListResponse
-)
+@router.get("/{user_id}/resource-grants", response_model=ResourceGrantListResponse)
 async def list_user_resource_grants(
     session: DbSessionDep,
     user_id: uuid.UUID,

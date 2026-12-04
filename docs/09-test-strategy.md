@@ -712,13 +712,14 @@ Dataset은 평가 전 FROZEN하고 실행 중 정답을 변경하지 않는다.
 - FTS/pgvector Tool retrieval
 - RBAC 목록 query
 - OPS-USER-01 User soft-delete: ADMIN Role gate on `/users`·`/roles`·`/permissions` (non-admin 403; `/auth/*` unchanged), If-Match, self-delete / last ACTIVE ADMIN on delete·status·ADMIN role revoke (ordered locks + PG concurrency), dependency 409, session·role·direct grant cleanup same TX, username reuse blocked (email contract unchanged), ownership/grant/execution create vs delete races (INACTIVE grant kept), history preserved (`user.delete` audit)
+- OPS-USER-02 User password management: optional `password`+`role_ids` on `POST /users` same TX (omit keeps metadata-only create), admin `POST /users/{id}/password` with ADMIN/CSRF/If-Match + session revoke + `user.password_reset` audit, Argon2id 8–1024, no password/hash leakage in response/audit/errors, invalid role_ids roll back create, non-admin 403, frontend register/edit/reset UX + corrected delete copy (username reuse only)
 - pagination/filter/sort
 - Schedule occurrence uniqueness
 - Audit append-only 권한
 - Audit integrity_hash verify + secret sanitizer
 - Audit cursor pagination (no duplicate/missing across pages)
 - Audit transaction atomicity (success mutation + AuditEvent same TX)
-- Audit initial actions: auth.login/logout, execution.create/cancel, approval.decision, schedule.trigger, user.delete
+- Audit initial actions: auth.login/logout, execution.create/cancel, approval.decision, schedule.trigger, user.create, user.delete, user.password_reset
 
 SQLite를 PostgreSQL Integration 대체로 사용하지 않는다.
 

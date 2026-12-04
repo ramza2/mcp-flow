@@ -29,13 +29,14 @@ class UserRepository:
         display_name: str,
         email: str,
         status: str,
+        password_hash: str | None = None,
     ) -> User:
         user = User(
             username=username,
             display_name=display_name,
             email=email,
             status=status,
-            password_hash=None,
+            password_hash=password_hash,
         )
         self._session.add(user)
         await self._session.flush()
@@ -47,9 +48,7 @@ class UserRepository:
         return result.scalar_one_or_none()
 
     async def get_by_username(self, username: str) -> User | None:
-        result = await self._session.execute(
-            self._live().where(User.username == username)
-        )
+        result = await self._session.execute(self._live().where(User.username == username))
         return result.scalar_one_or_none()
 
     async def username_taken(self, username: str, *, exclude_id: uuid.UUID | None = None) -> bool:
@@ -60,9 +59,13 @@ class UserRepository:
         return int((await self._session.execute(stmt)).scalar_one()) > 0
 
     async def lock_for_update(self, user_id: uuid.UUID) -> User | None:
-        result = await self._session.execute(
-            self._live().where(User.id == user_id).with_for_update()
+        stmt = (
+            self._live()
+            .where(User.id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
+        result = await self._session.execute(stmt)
         return result.scalar_one_or_none()
 
     async def soft_delete(
@@ -123,9 +126,7 @@ class UserRepository:
         rows = list(
             (
                 await self._session.execute(
-                    stmt.order_by(order)
-                    .offset((page - 1) * page_size)
-                    .limit(page_size)
+                    stmt.order_by(order).offset((page - 1) * page_size).limit(page_size)
                 )
             )
             .scalars()
@@ -171,14 +172,21 @@ class UserRepository:
     async def bump_lock_version(
         self, user_id: uuid.UUID, *, expected_lock_version: int
     ) -> User | None:
-        return await self.update_atomic(
-            user_id, expected_lock_version=expected_lock_version
-        )
+        return await self.update_atomic(user_id, expected_lock_version=expected_lock_version)
 
-    async def set_password_hash(self, user_id: uuid.UUID, password_hash: str) -> User | None:
+    async def set_password_hash(
+        self,
+        user_id: uuid.UUID,
+        password_hash: str,
+        *,
+        expected_lock_version: int | None = None,
+    ) -> User | None:
+        conditions = [User.id == user_id, User.deleted_at.is_(None)]
+        if expected_lock_version is not None:
+            conditions.append(User.lock_version == expected_lock_version)
         stmt = (
             update(User)
-            .where(User.id == user_id, User.deleted_at.is_(None))
+            .where(*conditions)
             .values(
                 password_hash=password_hash,
                 updated_at=func.now(),
@@ -188,9 +196,7 @@ class UserRepository:
         )
         return (await self._session.execute(stmt)).scalar_one_or_none()
 
-    async def set_last_login_at(
-        self, user_id: uuid.UUID, *, when: datetime
-    ) -> None:
+    async def set_last_login_at(self, user_id: uuid.UUID, *, when: datetime) -> None:
         await self._session.execute(
             update(User)
             .where(User.id == user_id, User.deleted_at.is_(None))

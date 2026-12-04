@@ -23,7 +23,9 @@ ACTION_EXECUTION_CANCEL = "execution.cancel"
 ACTION_APPROVAL_DECISION = "approval.decision"
 ACTION_SCHEDULE_TRIGGER = "schedule.trigger"
 ACTION_AGENT_DELETE = "agent.delete"
+ACTION_USER_CREATE = "user.create"
 ACTION_USER_DELETE = "user.delete"
+ACTION_USER_PASSWORD_RESET = "user.password_reset"
 
 
 class AuditWriter:

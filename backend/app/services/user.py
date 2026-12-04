@@ -9,7 +9,13 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.audit.writer import ACTION_USER_DELETE, AuditWriter
+from app.audit.writer import (
+    ACTION_USER_CREATE,
+    ACTION_USER_DELETE,
+    ACTION_USER_PASSWORD_RESET,
+    AuditWriter,
+)
+from app.auth.passwords import hash_password
 from app.bootstrap.approval_policy_manage import ADMIN_ROLE_CODE
 from app.core.errors import AppError
 from app.domain.enums import AuditActorType, AuditResult, ExecutionStatus, UserStatus
@@ -73,22 +79,85 @@ class UserService:
                 status_code=status.HTTP_409_CONFLICT,
             )
 
-    async def create(
-        self, data: UserCreate, *, actor_id: uuid.UUID | None = None
-    ) -> User:
+    async def _resolve_role_ids(self, role_ids: list[uuid.UUID] | None) -> list[uuid.UUID]:
+        if role_ids is None:
+            return []
+        unique_ids = list(dict.fromkeys(role_ids))
+        if len(unique_ids) != len(role_ids):
+            raise AppError(
+                code="VALIDATION_ERROR",
+                message="role_ids must not contain duplicates.",
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            )
+        for role_id in unique_ids:
+            if await self._roles.get(role_id) is None:
+                raise AppError(
+                    code="VALIDATION_ERROR",
+                    message=f"role_id {role_id} does not exist.",
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                )
+        return unique_ids
+
+    def _hash_password_or_raise(self, password: str) -> str:
+        try:
+            return hash_password(password)
+        except ValueError as exc:
+            raise AppError(
+                code="VALIDATION_ERROR",
+                message="password length is invalid.",
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            ) from exc
+
+    async def create(self, data: UserCreate, *, actor_id: uuid.UUID | None = None) -> User:
+        """Create user; optional password hash + roles in the same TX."""
         if actor_id is not None:
             await self._admin.begin_admin_write(actor_id)
-        await self._assert_username_available(data.username)
+
         try:
+            await self._assert_username_available(data.username)
+            password_hash: str | None = None
+            if data.password is not None:
+                password_hash = self._hash_password_or_raise(data.password)
+            role_ids = await self._resolve_role_ids(data.role_ids)
+
             user = await self._users.create(
                 username=data.username,
                 display_name=data.display_name,
                 email=data.email,
                 status=str(data.status),
+                password_hash=password_hash,
             )
+            if role_ids:
+                await self._user_roles.replace_all(user.id, role_ids)
+
+            if actor_id is not None:
+                await AuditWriter(self._session).append(
+                    actor_type=AuditActorType.USER,
+                    actor_id=str(actor_id),
+                    action=ACTION_USER_CREATE,
+                    result=AuditResult.SUCCESS,
+                    resource_type="USER",
+                    resource_id=str(user.id),
+                    after_data={
+                        "id": str(user.id),
+                        "username": user.username,
+                        "display_name": user.display_name,
+                        "email": user.email,
+                        "status": user.status,
+                    },
+                    change_set={
+                        "password_set": password_hash is not None,
+                        "role_ids_count": len(role_ids),
+                    },
+                    reason="admin_user_create",
+                )
+
             await self._session.commit()
             await self._session.refresh(user)
             return user
+        except AppError:
+            await self._session.rollback()
+            raise
         except IntegrityError as exc:
             await self._session.rollback()
             raise AppError(
@@ -96,6 +165,79 @@ class UserService:
                 message="username is already in use.",
                 status_code=status.HTTP_409_CONFLICT,
             ) from exc
+
+    async def reset_password(
+        self,
+        user_id: uuid.UUID,
+        *,
+        password: str,
+        actor_id: uuid.UUID,
+        expected_lock_version: int,
+    ) -> User:
+        """Admin password reset with session revoke + audit (OPS-USER-02)."""
+        active_admins = await self._admin.lock_active_admin_users()
+        await self._admin.require_admin(actor_id)
+
+        admin_by_id = {row.id: row for row in active_admins}
+        user = admin_by_id.get(user_id)
+        if user is None:
+            user = await self._users.lock_for_update(user_id)
+        if user is None:
+            raise AppError(
+                code="NOT_FOUND",
+                message="User not found.",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
+        if user.lock_version != expected_lock_version:
+            await self._session.rollback()
+            self._raise_version_conflict()
+
+        # Capture plain values before RETURNING mutates the identity-map row.
+        before_id = str(user.id)
+        before_username = user.username
+        before_lock_version = int(user.lock_version)
+
+        try:
+            encoded = self._hash_password_or_raise(password)
+            updated = await self._users.set_password_hash(
+                user_id,
+                encoded,
+                expected_lock_version=expected_lock_version,
+            )
+            if updated is None:
+                await self._session.rollback()
+                self._raise_version_conflict()
+
+            revoked_sessions = await self._sessions.revoke_all_for_user(user_id)
+            await AuditWriter(self._session).append(
+                actor_type=AuditActorType.USER,
+                actor_id=str(actor_id),
+                action=ACTION_USER_PASSWORD_RESET,
+                result=AuditResult.SUCCESS,
+                resource_type="USER",
+                resource_id=str(user_id),
+                before_data={
+                    "id": before_id,
+                    "username": before_username,
+                    "lock_version": before_lock_version,
+                },
+                after_data={
+                    "id": str(updated.id),
+                    "username": updated.username,
+                    "lock_version": int(updated.lock_version),
+                },
+                change_set={
+                    "password_set": True,
+                    "sessions_revoked": revoked_sessions,
+                },
+                reason="admin_password_reset",
+            )
+            await self._session.commit()
+            await self._session.refresh(updated)
+            return updated
+        except AppError:
+            await self._session.rollback()
+            raise
 
     async def get(self, user_id: uuid.UUID) -> User:
         return await self._require(user_id)
@@ -147,9 +289,7 @@ class UserService:
             payload["status"] = str(payload["status"])
 
         next_status = str(payload.get("status", user.status))
-        would_remain_admin = (
-            user_id in admin_by_id and next_status == UserStatus.ACTIVE.value
-        )
+        would_remain_admin = user_id in admin_by_id and next_status == UserStatus.ACTIVE.value
         self._admin.assert_not_last_active_admin(
             target_user_id=user_id,
             active_admins=active_admins,
@@ -232,9 +372,7 @@ class UserService:
         current_ids = set(await self._user_roles.list_role_ids(user_id))
         desired_ids = set(unique_ids)
         keeps_admin_role = any(role.code == ADMIN_ROLE_CODE for role in desired_roles)
-        would_remain_admin = (
-            user.status == UserStatus.ACTIVE.value and keeps_admin_role
-        )
+        would_remain_admin = user.status == UserStatus.ACTIVE.value and keeps_admin_role
         self._admin.assert_not_last_active_admin(
             target_user_id=user_id,
             active_admins=active_admins,
@@ -402,9 +540,7 @@ class UserService:
             ).scalar_one()
         )
         if execution_count:
-            blockers.append(
-                {"dependency": "ACTIVE_EXECUTION", "count": execution_count}
-            )
+            blockers.append({"dependency": "ACTIVE_EXECUTION", "count": execution_count})
 
         if not blockers:
             return
@@ -412,10 +548,7 @@ class UserService:
         kinds = ", ".join(str(item["dependency"]) for item in blockers)
         raise AppError(
             code="USER_HAS_DEPENDENCIES",
-            message=(
-                "User has operational dependencies and cannot be deleted "
-                f"({kinds})."
-            ),
+            message=(f"User has operational dependencies and cannot be deleted ({kinds})."),
             status_code=status.HTTP_409_CONFLICT,
             details=blockers,
         )
