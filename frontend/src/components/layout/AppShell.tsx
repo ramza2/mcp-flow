@@ -30,8 +30,8 @@ interface NavItem {
 /**
  * RBAC-UX01 formal mapping. Gaps (ungated, prior visibility preserved):
  * - /workflows — no workflow.read (only workflow.execute)
- * - /admin/model-profiles, /admin/jobs, /admin/settings — no admin.* bootstrap codes
- * - /admin/users, /admin/roles — gated by live ADMIN Role (OPS-USER-01)
+ * - /admin/users, /admin/roles, /admin/model-profiles, /admin/jobs, /admin/settings
+ *   — gated by live ADMIN Role (OPS-USER-03)
  * - /run (에이전트 실행) — no dedicated agent.execute UX code beyond grants
  */
 const navConfig: NavItem[] = [
@@ -70,14 +70,13 @@ const navConfig: NavItem[] = [
     label: '시스템 관리',
     icon: <Shield size={16} />,
     children: [
-      // Gaps: model-profiles/jobs/settings — no formal admin.* codes
       { label: '사용자 관리', path: '/admin/users', icon: <Users size={14} />, requireAdmin: true },
       { label: '역할 및 권한', path: '/admin/roles', icon: <Shield size={14} />, requireAdmin: true },
       { label: '승인 정책', path: '/admin/approval-policies', icon: <CheckSquare size={14} />, permission: 'approval.policy.manage' },
-      { label: '모델 설정', path: '/admin/model-profiles', icon: <Bot size={14} /> },
+      { label: '모델 설정', path: '/admin/model-profiles', icon: <Bot size={14} />, requireAdmin: true },
       { label: '감사 기록', path: '/admin/audit-logs', icon: <ScrollText size={14} />, permission: 'audit.read' },
-      { label: '백그라운드 작업', path: '/admin/jobs', icon: <Clock size={14} /> },
-      { label: '시스템 설정', path: '/admin/settings', icon: <Settings size={14} /> },
+      { label: '백그라운드 작업', path: '/admin/jobs', icon: <Clock size={14} />, requireAdmin: true },
+      { label: '시스템 설정', path: '/admin/settings', icon: <Settings size={14} />, requireAdmin: true },
     ],
   },
 ];

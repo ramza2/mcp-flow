@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider } from 'react-router';
 import { AuthProvider } from '../../src/auth/AuthProvider';
 import AppShell from '../../src/components/layout/AppShell';
+import RequireAdmin from '../../src/components/RequireAdmin';
 import { clearCsrfCache } from '../../src/api/csrf';
 import { mockAuthSession, mockEffectivePermissions } from '../fixtures/auth-api';
 
@@ -146,6 +147,69 @@ describe('AppShell session user', () => {
     expect(screen.getByRole('link', { name: '워크플로 관리' })).toBeInTheDocument();
 
     expect(screen.queryByRole('button', { name: 'MCP' })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '시스템 관리' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '시스템 관리' })).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { roles: ['ops_operator'], codes: ['agent.read'], admin: false, delegated: false },
+    { roles: ['ops_operator'], codes: ['audit.read', 'approval.policy.manage'], admin: false, delegated: true },
+    { roles: ['ADMIN'], codes: ['audit.read', 'approval.policy.manage'], admin: true, delegated: true },
+  ])('gates administrator navigation and preserves delegated links: $roles $codes', async ({
+    roles, codes, admin, delegated,
+  }) => {
+    vi.stubGlobal('fetch', authFetchMock(href =>
+      href.includes('/auth/permissions')
+        ? jsonResponse({ permission_codes: codes, role_codes: roles })
+        : null,
+    ));
+    const router = createMemoryRouter(
+      [{ path: '/', element: <AppShell />, children: [{ index: true, element: <div>홈</div> }] }],
+      { initialEntries: ['/'] },
+    );
+    render(<AuthProvider><RouterProvider router={router} /></AuthProvider>);
+    await waitFor(() => expect(screen.getAllByText('Demo User').length).toBeGreaterThan(0));
+    const group = screen.queryByRole('button', { name: '시스템 관리' });
+    if (!admin && !delegated) {
+      expect(group).not.toBeInTheDocument();
+      return;
+    }
+    expect(group).toBeInTheDocument();
+    fireEvent.click(group!);
+    for (const label of ['사용자 관리', '역할 및 권한', '모델 설정', '백그라운드 작업', '시스템 설정']) {
+      const link = screen.queryByRole('link', { name: label });
+      if (admin) expect(link).toBeInTheDocument();
+      else expect(link).not.toBeInTheDocument();
+    }
+    for (const label of ['승인 정책', '감사 기록']) {
+      const link = screen.queryByRole('link', { name: label });
+      if (delegated) expect(link).toBeInTheDocument();
+      else expect(link).not.toBeInTheDocument();
+    }
+  });
+
+  it.each([false, true])('protects direct administrator routes (ADMIN=%s)', async admin => {
+    vi.stubGlobal('fetch', authFetchMock(href =>
+      href.includes('/auth/permissions')
+        ? jsonResponse({ permission_codes: [], role_codes: admin ? ['ADMIN'] : ['ops_operator'] })
+        : null,
+    ));
+    const router = createMemoryRouter(
+      [{
+        path: '/', element: <AppShell />, children: [
+          { element: <RequireAdmin />, children: [
+            { path: 'admin/settings', element: <div>Protected Settings Body</div> },
+          ] },
+        ],
+      }],
+      { initialEntries: ['/admin/settings'] },
+    );
+    render(<AuthProvider><RouterProvider router={router} /></AuthProvider>);
+    await waitFor(() => expect(screen.getAllByText('Demo User').length).toBeGreaterThan(0));
+    if (admin) {
+      expect(screen.getByText('Protected Settings Body')).toBeInTheDocument();
+    } else {
+      expect(screen.getByText('접근 권한이 없습니다')).toBeInTheDocument();
+      expect(screen.queryByText('Protected Settings Body')).not.toBeInTheDocument();
+    }
   });
 });

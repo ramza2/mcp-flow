@@ -18,9 +18,9 @@ EMB_API = "/api/v1/model-profiles/embeddings"
 
 
 @pytest.fixture
-async def db_client(authenticated_db_client):
-    """Protected API tests use a real Session + CSRF (no auth bypass)."""
-    return authenticated_db_client
+async def db_client(admin_db_client):
+    """Management API tests use real ADMIN membership, Session and CSRF."""
+    return admin_db_client
 
 
 def _llm_body(**overrides: Any) -> dict[str, Any]:
@@ -449,7 +449,7 @@ async def test_embedding_patch_rejects_explicit_null_required_fields(
 
 @pytest.mark.asyncio
 async def test_llm_connection_test_mock_transport(
-    db_app, authenticated_db_client: AsyncClient
+    db_app, admin_db_client: AsyncClient
 ) -> None:
     calls: list[httpx.Request] = []
 
@@ -473,7 +473,7 @@ async def test_llm_connection_test_mock_transport(
             await provider.aclose()
 
     db_app.dependency_overrides[get_model_provider_client] = _override_provider
-    client = authenticated_db_client
+    client = admin_db_client
     try:
         created = await client.post(LLM_API, json=_llm_body())
         assert created.status_code == 201, created.text
@@ -500,7 +500,7 @@ async def test_llm_connection_test_mock_transport(
 @pytest.mark.asyncio
 async def test_llm_connection_errors_and_credential_fail_closed(
     db_app,
-    authenticated_db_client: AsyncClient,
+    admin_db_client: AsyncClient,
 ) -> None:
     scenarios: dict[str, Any] = {"mode": "timeout"}
 
@@ -527,7 +527,7 @@ async def test_llm_connection_errors_and_credential_fail_closed(
             await provider.aclose()
 
     db_app.dependency_overrides[get_model_provider_client] = _override_provider
-    client = authenticated_db_client
+    client = admin_db_client
     try:
         created = await client.post(LLM_API, json=_llm_body())
         assert created.status_code == 201, created.text
@@ -598,7 +598,7 @@ async def test_llm_connection_errors_and_credential_fail_closed(
 @pytest.mark.asyncio
 async def test_embedding_connection_test_dimension(
     db_app,
-    authenticated_db_client: AsyncClient,
+    admin_db_client: AsyncClient,
 ) -> None:
     scenarios: dict[str, Any] = {"dim": 8}
 
@@ -625,7 +625,7 @@ async def test_embedding_connection_test_dimension(
             await provider.aclose()
 
     db_app.dependency_overrides[get_model_provider_client] = _override_provider
-    client = authenticated_db_client
+    client = admin_db_client
     try:
         created = await client.post(EMB_API, json=_emb_body(dimension=8))
         assert created.status_code == 201, created.text
@@ -689,3 +689,30 @@ async def test_base_url_normalization_unit() -> None:
         join_api_path(normalize_openai_compatible_root("https://host/v1/"), "models")
         == "https://host/v1/models"
     )
+
+@pytest.mark.asyncio
+async def test_non_admin_can_read_but_cannot_manage_model_profiles(
+    authenticated_db_client: AsyncClient,
+) -> None:
+    client = authenticated_db_client
+    for base, body in ((LLM_API, _llm_body()), (EMB_API, _emb_body())):
+        assert (await client.get(base)).status_code == 200
+        profile_id = uuid.uuid4()
+        attempts = (
+            ("POST", base, body),
+            ("PATCH", f"{base}/{profile_id}", {"name": "Forbidden", "lock_version": 1}),
+            ("POST", f"{base}/{profile_id}/connection-tests", None),
+        )
+        for method, path, payload in attempts:
+            response = await client.request(
+                method, path, json=payload, headers={"If-Match": "1"}
+            )
+            assert response.status_code == 403, response.text
+            assert response.json()["error"]["code"] == "FORBIDDEN"
+
+    activate = await client.post(
+        f"{EMB_API}/{uuid.uuid4()}/activate-for-tools",
+        headers={"If-Match": "1"},
+    )
+    assert activate.status_code == 403, activate.text
+    assert activate.json()["error"]["code"] == "FORBIDDEN"
