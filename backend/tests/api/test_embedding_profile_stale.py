@@ -20,8 +20,9 @@ API_TOOLS = "/api/v1/mcp/tools"
 
 
 @pytest.fixture
-async def db_client(authenticated_db_client):
-    return authenticated_db_client
+async def db_client(admin_db_client):
+    """Profile mutations require real ADMIN membership, Session and CSRF."""
+    return admin_db_client
 
 
 async def _seed_ready_embedding(
@@ -347,15 +348,15 @@ async def test_credential_clear_marks_stale(
 
 @pytest.mark.asyncio
 async def test_tool_tag_casefold_noop_keeps_ready(
-    db_client: AsyncClient,
+    authenticated_db_client: AsyncClient,
     override_mcp_client,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    _server, tool = await _discover_tools(db_client, override_mcp_client)
+    _server, tool = await _discover_tools(authenticated_db_client, override_mcp_client)
     tool_id = uuid.UUID(tool["id"])
     version_id = uuid.UUID(tool["current_version_id"])
 
-    first = await db_client.patch(
+    first = await authenticated_db_client.patch(
         f"{API_TOOLS}/{tool_id}",
         headers={"If-Match": str(tool["lock_version"])},
         json={"tags": ["Weather", "Ops"]},
@@ -378,7 +379,7 @@ async def test_tool_tag_casefold_noop_keeps_ready(
     )
     await _seed_ready_embedding(db_session_factory, version_id=version_id, profile=profile)
 
-    second = await db_client.patch(
+    second = await authenticated_db_client.patch(
         f"{API_TOOLS}/{tool_id}",
         headers={"If-Match": str(lock)},
         json={"tags": ["weather", "Weather", "Ops"]},

@@ -399,6 +399,8 @@ POST  /model-profiles/embeddings/{profile_id}/activate-for-tools
 
 credential은 `secret_id`로만 전달한다.
 
+OPS-USER-03: Model Profile 생성·수정·연결 테스트·활성화 API는 live ACTIVE `ADMIN` Role을 요구한다. 기존 Session + CSRF 계약은 유지하며 일반 사용자는 403 `FORBIDDEN`을 반환받는다. GET 목록·상세 조회는 Agent 편집 등 기존 인증 사용자 계약을 유지한다. 신규 Permission은 추가하지 않는다.
+
 Create/Update/Response may include optional `request_timeout_ms`
 (integer, `1000`–`300000`, or `null`). `null`/omitted keeps runtime default
 `15000` for production `generate_json` / `embed_texts`. Connection-test

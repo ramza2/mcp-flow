@@ -6,6 +6,8 @@ import uuid
 from typing import Any
 
 import pytest
+from app.schemas.model_profile import LLMProfileCreate
+from app.services.llm_profile import LLMProfileService
 from httpx import AsyncClient
 
 API = "/api/v1/agents"
@@ -51,7 +53,11 @@ async def _create_agent(client: AsyncClient, **overrides: Any) -> dict[str, Any]
     return response.json()
 
 
-async def _create_llm_profile(client: AsyncClient, **overrides: Any) -> dict[str, Any]:
+async def _create_llm_profile(
+    client: AsyncClient, db_session_factory, **overrides: Any
+) -> dict[str, Any]:
+    # Model administration is ADMIN-only. Seed the prerequisite separately;
+    # the Agent actor remains a normal authenticated user.
     body = {
         "name": "Test LLM",
         "provider": "OPENAI_COMPATIBLE",
@@ -60,8 +66,11 @@ async def _create_llm_profile(client: AsyncClient, **overrides: Any) -> dict[str
         "parameters": {"temperature": 0.2},
     }
     body.update(overrides)
-    response = await client.post(PROFILES_API, json=body)
-    assert response.status_code == 201, response.text
+    async with db_session_factory() as session:
+        profile = await LLMProfileService(session).create(LLMProfileCreate(**body))
+        profile_id = str(profile.id)
+    response = await client.get(f"{PROFILES_API}/{profile_id}")
+    assert response.status_code == 200, response.text
     return response.json()
 
 
@@ -175,7 +184,7 @@ async def test_agent_active_and_archived_rules(
 ) -> None:
     created = await _create_agent(db_client)
     agent_id = created["id"]
-    profile = await _create_llm_profile(db_client)
+    profile = await _create_llm_profile(db_client, db_session_factory)
 
     active_reject = await db_client.patch(
         f"{API}/{agent_id}",
@@ -280,7 +289,7 @@ async def test_tool_grants_replace_and_draft_only(
 
     agent = await _create_agent(db_client)
     agent_id = agent["id"]
-    profile = await _create_llm_profile(db_client)
+    profile = await _create_llm_profile(db_client, db_session_factory)
     version = await db_client.post(
         f"{API}/{agent_id}/versions",
         json=_version_body(llm_profile_id=profile["id"]),
@@ -348,10 +357,10 @@ async def test_tool_grants_replace_and_draft_only(
 
 
 @pytest.mark.asyncio
-async def test_validation_rules(db_client: AsyncClient) -> None:
+async def test_validation_rules(db_client: AsyncClient, db_session_factory) -> None:
     agent = await _create_agent(db_client)
     agent_id = agent["id"]
-    profile = await _create_llm_profile(db_client)
+    profile = await _create_llm_profile(db_client, db_session_factory)
     profile_id = profile["id"]
 
     blank = await db_client.post(
@@ -457,7 +466,7 @@ async def test_publish_blocks_when_llm_profile_missing_after_valid(
     assert blocked.status_code == 409
     assert blocked.json()["error"]["code"] == "RESOURCE_CONFLICT"
 
-    profile = await _create_llm_profile(db_client)
+    profile = await _create_llm_profile(db_client, db_session_factory)
     version_ok = await db_client.post(
         f"{API}/{agent_id}/versions",
         json=_version_body(llm_profile_id=profile["id"]),
@@ -476,7 +485,7 @@ async def test_publish_deprecate_and_clone(db_client: AsyncClient, db_session_fa
     tool_id = await _seed_tool(db_session_factory)
     agent = await _create_agent(db_client)
     agent_id = agent["id"]
-    profile = await _create_llm_profile(db_client)
+    profile = await _create_llm_profile(db_client, db_session_factory)
 
     v1 = await db_client.post(
         f"{API}/{agent_id}/versions",
@@ -578,7 +587,7 @@ async def test_grant_change_invalidates_validation_and_blocks_publish(
     tool_b = await _seed_tool(db_session_factory, status="INACTIVE")
     agent = await _create_agent(db_client)
     agent_id = agent["id"]
-    profile = await _create_llm_profile(db_client)
+    profile = await _create_llm_profile(db_client, db_session_factory)
     version = await db_client.post(
         f"{API}/{agent_id}/versions",
         json=_version_body(llm_profile_id=profile["id"]),
@@ -759,11 +768,11 @@ async def test_agent_delete_own_draft_without_publish_history(
 
 @pytest.mark.asyncio
 async def test_agent_delete_rejects_active_and_publish_history(
-    db_client: AsyncClient,
+    db_client: AsyncClient, db_session_factory
 ) -> None:
     created = await _create_agent(db_client, name="Published Agent")
     agent_id = created["id"]
-    profile = await _create_llm_profile(db_client)
+    profile = await _create_llm_profile(db_client, db_session_factory)
     version = await db_client.post(
         f"{API}/{agent_id}/versions",
         json=_version_body(llm_profile_id=profile["id"]),

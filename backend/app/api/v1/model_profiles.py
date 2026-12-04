@@ -8,7 +8,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, Query, status
 
-from app.api.dependencies import DbSessionDep
+from app.api.dependencies import DbSessionDep, require_admin_principal
 from app.core.errors import AppError
 from app.model_provider.client import ModelProviderClient
 from app.schemas.model_profile import (
@@ -122,7 +122,12 @@ async def list_llm_profiles(
     )
 
 
-@router.post("/llm", response_model=LLMProfileResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/llm",
+    response_model=LLMProfileResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_admin_principal)],
+)
 async def create_llm_profile(
     session: DbSessionDep, body: LLMProfileCreate
 ) -> LLMProfileResponse:
@@ -138,7 +143,11 @@ async def get_llm_profile(
     return LLMProfileResponse.model_validate(profile)
 
 
-@router.patch("/llm/{profile_id}", response_model=LLMProfileResponse)
+@router.patch(
+    "/llm/{profile_id}",
+    response_model=LLMProfileResponse,
+    dependencies=[Depends(require_admin_principal)],
+)
 async def patch_llm_profile(
     session: DbSessionDep,
     profile_id: uuid.UUID,
@@ -157,6 +166,7 @@ async def patch_llm_profile(
 @router.post(
     "/llm/{profile_id}/connection-tests",
     response_model=ModelProfileConnectionTestResponse,
+    dependencies=[Depends(require_admin_principal)],
 )
 async def test_llm_connection(
     session: DbSessionDep,
@@ -195,6 +205,7 @@ async def list_embedding_profiles(
     "/embeddings",
     response_model=EmbeddingProfileResponse,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_admin_principal)],
 )
 async def create_embedding_profile(
     session: DbSessionDep, body: EmbeddingProfileCreate
@@ -211,7 +222,11 @@ async def get_embedding_profile(
     return EmbeddingProfileResponse.model_validate(profile)
 
 
-@router.patch("/embeddings/{profile_id}", response_model=EmbeddingProfileResponse)
+@router.patch(
+    "/embeddings/{profile_id}",
+    response_model=EmbeddingProfileResponse,
+    dependencies=[Depends(require_admin_principal)],
+)
 async def patch_embedding_profile(
     session: DbSessionDep,
     profile_id: uuid.UUID,
@@ -230,6 +245,7 @@ async def patch_embedding_profile(
 @router.post(
     "/embeddings/{profile_id}/connection-tests",
     response_model=ModelProfileConnectionTestResponse,
+    dependencies=[Depends(require_admin_principal)],
 )
 async def test_embedding_connection(
     session: DbSessionDep,
@@ -244,6 +260,7 @@ async def test_embedding_connection(
 @router.post(
     "/embeddings/{profile_id}/activate-for-tools",
     response_model=EmbeddingProfileResponse,
+    dependencies=[Depends(require_admin_principal)],
 )
 async def activate_embedding_for_tools(
     session: DbSessionDep,

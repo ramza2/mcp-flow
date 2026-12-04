@@ -1,6 +1,7 @@
 import { createBrowserRouter } from 'react-router';
 import AppShell from './components/layout/AppShell';
 import RequireAuth from './components/RequireAuth';
+import RequireAdmin from './components/RequireAdmin';
 
 // Auth
 import Login from './screens/Login';
@@ -110,17 +111,23 @@ export const router = createBrowserRouter([
           { path: 'tool-factory/new', Component: ToolFactoryNew },
           { path: 'tool-factory/:buildId', Component: FactoryBuildDetail },
 
-          // Admin
-          { path: 'admin/users', Component: Users },
-          { path: 'admin/users/:userId', Component: UserDetail },
-          { path: 'admin/roles', Component: Roles },
+          // Admin-only screens (UX guard; backend remains authoritative).
+          {
+            Component: RequireAdmin,
+            children: [
+              { path: 'admin/users', Component: Users },
+              { path: 'admin/users/:userId', Component: UserDetail },
+              { path: 'admin/roles', Component: Roles },
+              { path: 'admin/model-profiles', Component: ModelProfiles },
+              { path: 'admin/model-profiles/:profileId', Component: ModelProfileDetail },
+              { path: 'admin/jobs', Component: Jobs },
+              { path: 'admin/jobs/:jobId', Component: JobDetail },
+              { path: 'admin/settings', Component: SystemSettings },
+            ],
+          },
+          // Explicitly delegated permissions remain independent of ADMIN.
           { path: 'admin/approval-policies', Component: ApprovalPolicies },
-          { path: 'admin/model-profiles', Component: ModelProfiles },
-          { path: 'admin/model-profiles/:profileId', Component: ModelProfileDetail },
           { path: 'admin/audit-logs', Component: AuditLogs },
-          { path: 'admin/jobs', Component: Jobs },
-          { path: 'admin/jobs/:jobId', Component: JobDetail },
-          { path: 'admin/settings', Component: SystemSettings },
         ],
       },
     ],
