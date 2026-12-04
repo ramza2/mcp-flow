@@ -199,6 +199,14 @@ class AuthorizationResolver:
                 codes.add(permission.code)
         return codes
 
+    async def get_effective_role_codes(self, user_id: uuid.UUID) -> set[str]:
+        """Live Role codes for an ACTIVE live user (empty otherwise)."""
+        user = await self._users.get(user_id)
+        if user is None or user.status != UserStatus.ACTIVE:
+            return set()
+        roles = await self._user_roles.list_roles(user_id)
+        return {role.code for role in roles}
+
     async def has_permission(self, user_id: uuid.UUID, permission_code: str) -> bool:
         codes = await self.get_effective_permission_codes(user_id)
         return permission_code in codes

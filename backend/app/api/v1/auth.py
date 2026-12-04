@@ -101,15 +101,18 @@ async def get_effective_permissions(
     principal: CurrentPrincipalDep,
     session: DbSessionDep,
 ) -> EffectivePermissionsResponse:
-    """Return the session user's effective Role permission codes.
+    """Return the session user's effective Role permission / role codes.
 
-    Reuses AuthorizationResolver.get_effective_permission_codes.
-    Does not create Roles, grant permissions, or mutate Session/CSRF.
+    Reuses AuthorizationResolver helpers. Does not create Roles, grant
+    permissions, or mutate Session/CSRF. ``role_codes`` supports ADMIN-menu UX.
     """
-    codes = await AuthorizationResolver(session).get_effective_permission_codes(
-        principal.user_id
+    resolver = AuthorizationResolver(session)
+    codes = await resolver.get_effective_permission_codes(principal.user_id)
+    role_codes = await resolver.get_effective_role_codes(principal.user_id)
+    return EffectivePermissionsResponse(
+        permission_codes=sorted(codes),
+        role_codes=sorted(role_codes),
     )
-    return EffectivePermissionsResponse(permission_codes=sorted(codes))
 
 
 @router.post(

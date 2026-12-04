@@ -121,6 +121,7 @@ Permission이 없는 메뉴는 숨기되 직접 URL/API 접근은 Backend가 최
 
 OPS-USER-01 사용자 삭제 UX:
 
+- 사이드바 사용자/역할 메뉴와 삭제 버튼은 live `ADMIN` Role(`GET /auth/permissions.role_codes`) 기준으로 표시한다. Backend ADMIN membership이 최종 권한이다.
 - 목록·상세에 삭제 버튼과 한글 확인창을 제공한다. 확인 후에만 `DELETE /users/{id}` + `If-Match`를 호출한다.
 - 자기 자신은 버튼을 비활성화하고 안내한다. 마지막 ACTIVE 관리자·운영 의존성·버전 충돌·권한 부족은 서버 error code 기준 한글 안내로 표시한다.
 - 버전 충돌 시 최신 사용자를 다시 조회한다. `PermissionGate`는 UX 보조일 뿐이며 Backend가 최종 권한이다.

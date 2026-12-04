@@ -5,9 +5,13 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Header, Query, Response, status
+from fastapi import APIRouter, Depends, Header, Query, Response, status
 
-from app.api.dependencies import CurrentPrincipalDep, DbSessionDep
+from app.api.dependencies import (
+    CurrentPrincipalDep,
+    DbSessionDep,
+    require_admin_principal,
+)
 from app.core.errors import AppError
 from app.schemas.auth import (
     ResourceGrantCreate,
@@ -23,7 +27,11 @@ from app.schemas.auth import (
 from app.services.authorization import ResourceGrantService
 from app.services.user import UserService
 
-router = APIRouter(prefix="/users", tags=["users"])
+router = APIRouter(
+    prefix="/users",
+    tags=["users"],
+    dependencies=[Depends(require_admin_principal)],
+)
 
 
 def _parse_if_match(if_match: str | None) -> int | None:
@@ -124,6 +132,7 @@ async def get_user(session: DbSessionDep, user_id: uuid.UUID) -> UserResponse:
 @router.patch("/{user_id}", response_model=UserResponse)
 async def patch_user(
     session: DbSessionDep,
+    principal: CurrentPrincipalDep,
     user_id: uuid.UUID,
     body: UserUpdate,
     if_match: Annotated[str | None, Header(alias="If-Match")] = None,
@@ -132,7 +141,10 @@ async def patch_user(
         if_match=if_match, body_lock_version=body.lock_version
     )
     user = await UserService(session).update(
-        user_id, body, expected_lock_version=expected
+        user_id,
+        body,
+        actor_id=principal.user_id,
+        expected_lock_version=expected,
     )
     return UserResponse.model_validate(user)
 
@@ -174,13 +186,17 @@ async def list_user_roles(
 @router.put("/{user_id}/roles", response_model=list[RoleResponse])
 async def replace_user_roles(
     session: DbSessionDep,
+    principal: CurrentPrincipalDep,
     user_id: uuid.UUID,
     body: UserRoleReplaceRequest,
     if_match: Annotated[str | None, Header(alias="If-Match")] = None,
 ) -> list[RoleResponse]:
     expected = _require_if_match(if_match)
     roles = await UserService(session).replace_roles(
-        user_id, body, expected_lock_version=expected
+        user_id,
+        body,
+        actor_id=principal.user_id,
+        expected_lock_version=expected,
     )
     return [RoleResponse.model_validate(role) for role in roles]
 

@@ -286,15 +286,19 @@ POST  /users/{user_id}/resource-grants
 DELETE /users/{user_id}/resource-grants/{grant_id}
 ```
 
-`DELETE /users/{user_id}` (OPS-USER-01):
+User / Role / Permission administration authz (OPS-USER-01):
+
+- `GET|POST|PATCH|DELETE /users…`, `GET|POST|PATCH|PUT /roles…`, `GET /permissions` require authenticated Session + CSRF (unsafe) **and** live ACTIVE User with live Role `code=ADMIN` (DB re-read). Non-admin → `403 FORBIDDEN`. No new Permission code / migration.
+- `GET /auth/permissions` remains available to all authenticated users and additionally returns `role_codes` (live Role codes) for ADMIN-menu UX.
+
+`DELETE /users/{user_id}`:
 
 - Soft delete (`deleted_at`). Requires `If-Match: lock_version`.
-- Same auth boundary as existing User management endpoints (authenticated Session + CSRF); no new permission code.
 - Blocks self-delete (`409 USER_SELF_DELETE_FORBIDDEN`).
-- Blocks deleting the last `ACTIVE` user with Role `code=ADMIN` (`409 USER_LAST_ADMIN_PROTECTED`), with row locks to prevent concurrent last-admin bypass.
+- Last ACTIVE ADMIN protection (`409 USER_LAST_ADMIN_PROTECTED`) also applies to status changes that leave ACTIVE and to ADMIN Role revocation on `PUT /users/{id}/roles`, with ordered ADMIN row locks and post-lock actor revalidation.
 - Blocks when operational dependencies remain (`409 USER_HAS_DEPENDENCIES`) with stable `details[]` of `{dependency, count}` for `AGENT` / `WORKFLOW` / `SCHEDULE` / `ACTIVE_EXECUTION`. No cascade delete.
 - Same TX: revoke Sessions, clear `user_roles`, delete direct User ResourceGrants, set `deleted_at`, append Audit action `user.delete`.
-- Preserves Execution / Approval / Audit history. Soft-deleted username/email cannot be reused on `POST /users` or email `PATCH`.
+- Preserves Execution / Approval / Audit history. Soft-deleted username cannot be reused; email reuse follows the existing contract.
 
 ### Role/Permission
 

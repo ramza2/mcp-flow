@@ -23,7 +23,8 @@ import { formatUserDeleteError, isSelfUser } from './userDeleteUx';
 export default function UserDetail() {
   const { userId } = useParams();
   const navigate = useNavigate();
-  const { user: currentUser } = useAuth();
+  const { user: currentUser, isAdmin } = useAuth();
+  const canManageUsers = isAdmin();
   const [tab, setTab] = useState('profile');
   const [user, setUser] = useState<AdminUser | null>(null);
   const [roles, setRoles] = useState<AdminRole[]>([]);
@@ -135,8 +136,14 @@ export default function UserDetail() {
             <Button
               size="sm"
               variant="danger"
-              disabled={selfTarget}
-              title={selfTarget ? '자기 자신은 삭제할 수 없습니다.' : '사용자 삭제'}
+              disabled={selfTarget || !canManageUsers}
+              title={
+                !canManageUsers
+                  ? 'ADMIN 역할이 필요합니다.'
+                  : selfTarget
+                    ? '자기 자신은 삭제할 수 없습니다.'
+                    : '사용자 삭제'
+              }
               onClick={() => {
                 setFeedback(null);
                 setFeedbackTone('info');

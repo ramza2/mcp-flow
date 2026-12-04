@@ -5,9 +5,9 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Header, Query, Response, status
+from fastapi import APIRouter, Depends, Header, Query, Response, status
 
-from app.api.dependencies import DbSessionDep
+from app.api.dependencies import DbSessionDep, require_admin_principal
 from app.core.errors import AppError
 from app.schemas.auth import (
     PermissionResponse,
@@ -23,7 +23,11 @@ from app.schemas.auth import (
 from app.services.authorization import ResourceGrantService
 from app.services.role import RoleService
 
-router = APIRouter(prefix="/roles", tags=["roles"])
+router = APIRouter(
+    prefix="/roles",
+    tags=["roles"],
+    dependencies=[Depends(require_admin_principal)],
+)
 
 
 def _parse_if_match(if_match: str | None) -> int | None:

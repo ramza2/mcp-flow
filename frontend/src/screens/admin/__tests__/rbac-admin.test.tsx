@@ -55,6 +55,7 @@ beforeEach(() => {
 
 function renderUserDetail(userId = 'user-1', authUserId = 'admin-1') {
   const auth = buildAuthContext({
+    roleCodes: ['ADMIN'],
     user: {
       id: authUserId,
       username: 'admin',
@@ -106,5 +107,28 @@ describe('Admin RBAC screens', () => {
     const deleteButton = await screen.findByRole('button', { name: '삭제' });
     expect((deleteButton as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByText(/자기 자신은 삭제할 수 없습니다/)).toBeTruthy();
+  });
+
+  it('hides delete for non-ADMIN actors', async () => {
+    const auth = buildAuthContext({
+      roleCodes: [],
+      user: {
+        id: 'admin-1',
+        username: 'operator',
+        display_name: 'Operator',
+        email: 'ops@example.com',
+        status: 'ACTIVE',
+      },
+    });
+    render(
+      <AuthContext.Provider value={auth}>
+        <MemoryRouter initialEntries={['/admin/users/user-1']}>
+          <Routes><Route path="/admin/users/:userId" element={<UserDetail />} /></Routes>
+        </MemoryRouter>
+      </AuthContext.Provider>,
+    );
+    const deleteButton = await screen.findByRole('button', { name: '삭제' });
+    expect((deleteButton as HTMLButtonElement).disabled).toBe(true);
+    expect((deleteButton as HTMLButtonElement).title).toContain('ADMIN');
   });
 });

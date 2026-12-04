@@ -409,7 +409,30 @@ async def test_bootstrap_set_password_and_session_revoke(
         )
     ).status_code == 200
 
-    # password still not accepted on User create API (needs Session + CSRF to reach handler)
+    # password still not accepted on User create API (needs ADMIN + Session + CSRF)
+    from app.bootstrap.approval_policy_manage import ADMIN_ROLE_CODE
+    from app.repositories.role import RoleRepository
+    from app.schemas.auth import UserRoleReplaceRequest
+    from app.services.user import UserService
+
+    async with db_session_factory() as session:
+        roles = RoleRepository(session)
+        admin = await roles.get_by_code(ADMIN_ROLE_CODE)
+        if admin is None:
+            admin = await roles.create(
+                code=ADMIN_ROLE_CODE,
+                name="Administrator",
+                description="test admin",
+            )
+            await session.commit()
+        live = await UserRepository(session).get(uuid.UUID(user["id"]))
+        assert live is not None
+        await UserService(session).replace_roles(
+            uuid.UUID(user["id"]),
+            UserRoleReplaceRequest(role_ids=[admin.id]),
+            expected_lock_version=live.lock_version,
+        )
+
     csrf = await db_client.get(f"{AUTH}/csrf")
     assert csrf.status_code == 200
     inject = await db_client.post(
@@ -446,9 +469,9 @@ async def test_protected_apis_require_session(
 
 @pytest.mark.asyncio
 async def test_protected_apis_require_csrf_on_unsafe(
-    authenticated_db_client: AsyncClient,
+    admin_db_client: AsyncClient,
 ) -> None:
-    client = authenticated_db_client
+    client = admin_db_client
     # Drop CSRF header to prove Session alone is insufficient for unsafe methods.
     client.headers.pop("X-CSRF-Token", None)
 
@@ -464,7 +487,7 @@ async def test_protected_apis_require_csrf_on_unsafe(
     assert no_csrf.status_code == 403
     assert no_csrf.json()["error"]["code"] == "AUTH_CSRF_INVALID"
 
-    # GET still works with Session only.
+    # GET still works with Session only (ADMIN membership required for /users).
     listing = await client.get(USERS)
     assert listing.status_code == 200
 
@@ -492,7 +515,7 @@ async def test_effective_permissions_empty_without_roles(
     response = await authenticated_db_client.get(f"{AUTH}/permissions")
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body == {"permission_codes": []}
+    assert body == {"permission_codes": [], "role_codes": []}
 
 
 @pytest.mark.asyncio
@@ -507,53 +530,50 @@ async def test_effective_permissions_requires_session(
 @pytest.mark.asyncio
 async def test_effective_permissions_reuses_role_membership(
     authenticated_db_client: AsyncClient,
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """GET /auth/permissions returns AuthorizationResolver effective codes only."""
+    """GET /auth/permissions returns effective codes + live role_codes."""
     from app.domain.enums import BOOTSTRAP_PERMISSION_CODES
+    from app.repositories.role import (
+        PermissionRepository,
+        RolePermissionRepository,
+        RoleRepository,
+    )
+    from app.repositories.user import UserRepository
+    from app.schemas.auth import UserRoleReplaceRequest
+    from app.services.user import UserService
 
     client = authenticated_db_client
     session_info = await client.get(f"{AUTH}/session")
     assert session_info.status_code == 200
-    user_id = session_info.json()["user"]["id"]
-    user_detail = await client.get(f"{USERS}/{user_id}")
-    assert user_detail.status_code == 200
-    lock_version = user_detail.json()["lock_version"]
-
-    role = await client.post(
-        "/api/v1/roles",
-        json={
-            "code": f"ops_{uuid.uuid4().hex[:8]}",
-            "name": "Ops Reader",
-            "description": "test role for effective permissions",
-        },
-    )
-    assert role.status_code == 201, role.text
-    role_id = role.json()["id"]
-
-    perms = await client.get("/api/v1/permissions", params={"page_size": 100})
-    assert perms.status_code == 200
+    user_id = uuid.UUID(session_info.json()["user"]["id"])
     wanted = {"execution.read", "agent.read", "approval.decide"}
-    permission_ids = [
-        item["id"] for item in perms.json()["items"] if item["code"] in wanted
-    ]
-    assert len(permission_ids) == 3
+    role_code = f"ops_{uuid.uuid4().hex[:8]}"
 
-    replaced = await client.put(
-        f"/api/v1/roles/{role_id}/permissions",
-        headers={"If-Match": str(role.json()["lock_version"])},
-        json={"permission_ids": permission_ids},
-    )
-    assert replaced.status_code == 200, replaced.text
-
-    assigned = await client.put(
-        f"{USERS}/{user_id}/roles",
-        headers={"If-Match": str(lock_version)},
-        json={"role_ids": [role_id]},
-    )
-    assert assigned.status_code == 200, assigned.text
+    async with db_session_factory() as session:
+        role = await RoleRepository(session).create(
+            code=role_code,
+            name="Ops Reader",
+            description="test role for effective permissions",
+        )
+        permission_ids: list[uuid.UUID] = []
+        for code in wanted:
+            perm = await PermissionRepository(session).get_by_code(code)
+            assert perm is not None
+            permission_ids.append(perm.id)
+        await RolePermissionRepository(session).replace_all(role.id, permission_ids)
+        user = await UserRepository(session).get(user_id)
+        assert user is not None
+        await UserService(session).replace_roles(
+            user_id,
+            UserRoleReplaceRequest(role_ids=[role.id]),
+            expected_lock_version=user.lock_version,
+        )
 
     effective = await client.get(f"{AUTH}/permissions")
     assert effective.status_code == 200, effective.text
-    codes = effective.json()["permission_codes"]
+    body = effective.json()
+    codes = body["permission_codes"]
     assert codes == sorted(wanted)
     assert set(codes).issubset(set(BOOTSTRAP_PERMISSION_CODES))
+    assert body["role_codes"] == [role_code]

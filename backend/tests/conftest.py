@@ -222,6 +222,46 @@ async def authenticated_db_client(
 
 
 @pytest.fixture
+async def admin_db_client(
+    authenticated_db_client: AsyncClient,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> AsyncIterator[AsyncClient]:
+    """Authenticated client whose session user holds live Role ADMIN."""
+    import uuid
+
+    from app.bootstrap.approval_policy_manage import ADMIN_ROLE_CODE
+    from app.repositories.role import RoleRepository
+    from app.repositories.user import UserRepository
+    from app.schemas.auth import UserRoleReplaceRequest
+    from app.services.user import UserService
+
+    client = authenticated_db_client
+    session_info = await client.get("/api/v1/auth/session")
+    assert session_info.status_code == 200, session_info.text
+    user_id = uuid.UUID(session_info.json()["user"]["id"])
+
+    async with db_session_factory() as session:
+        roles = RoleRepository(session)
+        admin = await roles.get_by_code(ADMIN_ROLE_CODE)
+        if admin is None:
+            admin = await roles.create(
+                code=ADMIN_ROLE_CODE,
+                name="Administrator",
+                description="test admin",
+            )
+            await session.commit()
+        user = await UserRepository(session).get(user_id)
+        assert user is not None
+        await UserService(session).replace_roles(
+            user_id,
+            UserRoleReplaceRequest(role_ids=[admin.id]),
+            expected_lock_version=user.lock_version,
+        )
+
+    yield client
+
+
+@pytest.fixture
 def mcp_client_factory() -> Callable[[MCPHttpClient], Callable[[], AsyncIterator[MCPHttpClient]]]:
     """Build a FastAPI dependency override for ``get_mcp_http_client``."""
 

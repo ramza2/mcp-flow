@@ -95,6 +95,11 @@ class AgentService:
         )
 
     async def create(self, data: AgentCreate, *, owner_id: uuid.UUID) -> Agent:
+        from app.services.admin_authz import AdminAuthorization
+
+        # Serialize against User soft-delete so deleted owners cannot gain new Agents.
+        await AdminAuthorization(self._session).lock_user_for_ownership(owner_id)
+
         code = _generate_agent_code(data.name)
         if await self._agents.get_by_code(code) is not None:
             code = _generate_agent_code(data.name)

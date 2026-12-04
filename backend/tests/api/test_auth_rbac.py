@@ -18,9 +18,9 @@ AGENTS = "/api/v1/agents"
 
 
 @pytest.fixture
-async def db_client(authenticated_db_client):
-    """Protected API tests use a real Session + CSRF (no auth bypass)."""
-    return authenticated_db_client
+async def db_client(admin_db_client):
+    """User/Role/Permission APIs require live ADMIN (OPS-USER-01)."""
+    return admin_db_client
 
 
 def _user_body(**overrides: Any) -> dict[str, Any]:

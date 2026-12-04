@@ -59,13 +59,6 @@ class UserRepository:
             stmt = stmt.where(User.id != exclude_id)
         return int((await self._session.execute(stmt)).scalar_one()) > 0
 
-    async def email_taken(self, email: str, *, exclude_id: uuid.UUID | None = None) -> bool:
-        """True when email is used by any row, including soft-deleted users."""
-        stmt = select(func.count()).select_from(User).where(User.email == email)
-        if exclude_id is not None:
-            stmt = stmt.where(User.id != exclude_id)
-        return int((await self._session.execute(stmt)).scalar_one()) > 0
-
     async def lock_for_update(self, user_id: uuid.UUID) -> User | None:
         result = await self._session.execute(
             self._live().where(User.id == user_id).with_for_update()

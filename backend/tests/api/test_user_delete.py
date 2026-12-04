@@ -30,8 +30,8 @@ AUTH = "/api/v1/auth"
 
 
 @pytest.fixture
-async def db_client(authenticated_db_client: AsyncClient) -> AsyncClient:
-    return authenticated_db_client
+async def db_client(admin_db_client: AsyncClient) -> AsyncClient:
+    return admin_db_client
 
 
 def _user_body(**overrides: Any) -> dict[str, Any]:
@@ -231,39 +231,49 @@ async def test_delete_version_conflict(db_client: AsyncClient) -> None:
 
 
 @pytest.mark.asyncio
-async def test_delete_last_active_admin_blocked(
+async def test_last_active_admin_self_paths_blocked_and_peer_delete_allowed(
     db_client: AsyncClient,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
+    """ADMIN-gated APIs always have an ADMIN actor, so peer-delete of another
+    ADMIN is allowed when the actor remains. Last-admin protection applies to
+    the actor demoting/deactivating themselves while sole ACTIVE ADMIN.
+    """
     admin_role_id = await _ensure_admin_role(db_session_factory)
-    sole = await _create_user(db_client)
+    actor_id = await _actor_user_id(db_client)
+    actor_detail = await db_client.get(f"{USERS}/{actor_id}")
+    assert actor_detail.status_code == 200
+    actor_lock = actor_detail.json()["lock_version"]
+
+    self_inactive = await db_client.patch(
+        f"{USERS}/{actor_id}",
+        headers={"If-Match": str(actor_lock)},
+        json={"status": "INACTIVE", "lock_version": actor_lock},
+    )
+    assert self_inactive.status_code == 409
+    assert self_inactive.json()["error"]["code"] == "USER_LAST_ADMIN_PROTECTED"
+    assert self_inactive.json()["error"]["details"] == [
+        {"dependency": "ACTIVE_ADMIN", "count": 1}
+    ]
+
+    self_demote = await db_client.put(
+        f"{USERS}/{actor_id}/roles",
+        headers={"If-Match": str(actor_lock)},
+        json={"role_ids": []},
+    )
+    assert self_demote.status_code == 409
+    assert self_demote.json()["error"]["code"] == "USER_LAST_ADMIN_PROTECTED"
+
+    peer = await _create_user(db_client)
     await _assign_admin(
         db_session_factory,
-        user_id=uuid.UUID(sole["id"]),
+        user_id=uuid.UUID(peer["id"]),
         admin_role_id=admin_role_id,
     )
-    detail = await db_client.get(f"{USERS}/{sole['id']}")
-    assert detail.status_code == 200
-
-    blocked = await db_client.delete(
-        f"{USERS}/{sole['id']}",
-        headers={"If-Match": str(detail.json()["lock_version"])},
-    )
-    assert blocked.status_code == 409
-    body = blocked.json()["error"]
-    assert body["code"] == "USER_LAST_ADMIN_PROTECTED"
-    assert body["details"] == [{"dependency": "ACTIVE_ADMIN", "count": 1}]
-
-    other = await _create_user(db_client)
-    await _assign_admin(
-        db_session_factory,
-        user_id=uuid.UUID(other["id"]),
-        admin_role_id=admin_role_id,
-    )
-    refreshed = await db_client.get(f"{USERS}/{sole['id']}")
+    peer_detail = await db_client.get(f"{USERS}/{peer['id']}")
     allowed = await db_client.delete(
-        f"{USERS}/{sole['id']}",
-        headers={"If-Match": str(refreshed.json()["lock_version"])},
+        f"{USERS}/{peer['id']}",
+        headers={"If-Match": str(peer_detail.json()["lock_version"])},
     )
     assert allowed.status_code == 204, allowed.text
 
@@ -336,7 +346,7 @@ async def test_delete_blocked_by_active_execution(
 
 
 @pytest.mark.asyncio
-async def test_deleted_username_and_email_cannot_be_reused(
+async def test_deleted_username_cannot_be_reused_email_may_reuse(
     db_client: AsyncClient,
 ) -> None:
     created = await _create_user(db_client)
@@ -353,36 +363,108 @@ async def test_deleted_username_and_email_cannot_be_reused(
     assert username_reuse.status_code == 409
     assert username_reuse.json()["error"]["code"] == "RESOURCE_CONFLICT"
 
+    # Existing email contract is unchanged — soft-deleted emails may be reused.
     email_reuse = await db_client.post(
         USERS,
         json=_user_body(email=created["email"]),
     )
-    assert email_reuse.status_code == 409
-    assert email_reuse.json()["error"]["code"] == "RESOURCE_CONFLICT"
+    assert email_reuse.status_code == 201, email_reuse.text
 
 
 @pytest.mark.asyncio
-async def test_inactive_admin_does_not_count_as_last_admin(
+async def test_non_admin_and_unauthenticated_cannot_manage_users(
+    authenticated_db_client: AsyncClient,
+    db_app,
+) -> None:
+    from httpx import ASGITransport
+
+    # Ordinary authenticated user (no ADMIN) is forbidden.
+    forbidden = await authenticated_db_client.get(USERS)
+    assert forbidden.status_code == 403
+    assert forbidden.json()["error"]["code"] == "FORBIDDEN"
+
+    created_probe = await authenticated_db_client.post(USERS, json=_user_body())
+    assert created_probe.status_code == 403
+
+    # Fresh client with no Session cookie → 401 (do not reuse authenticated fixture client).
+    transport = ASGITransport(app=db_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as bare:
+        unauth = await bare.get(USERS)
+    assert unauth.status_code == 401
+    assert unauth.json()["error"]["code"] == "AUTH_SESSION_INVALID"
+
+    # CSRF missing on unsafe method fails closed before/with ADMIN gate.
+    no_csrf = await authenticated_db_client.post(
+        USERS,
+        json=_user_body(),
+        headers={"X-CSRF-Token": ""},
+    )
+    assert no_csrf.status_code in {401, 403, 422}
+    assert no_csrf.json()["error"]["code"] in {
+        "AUTH_CSRF_INVALID",
+        "FORBIDDEN",
+        "VALIDATION_ERROR",
+    }
+
+
+@pytest.mark.asyncio
+async def test_peer_admin_may_be_demoted_when_actor_remains(
     db_client: AsyncClient,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     admin_role_id = await _ensure_admin_role(db_session_factory)
-    active = await _create_user(db_client)
-    inactive = await _create_user(db_client, status=UserStatus.INACTIVE.value)
+    peer = await _create_user(db_client)
     await _assign_admin(
         db_session_factory,
-        user_id=uuid.UUID(active["id"]),
+        user_id=uuid.UUID(peer["id"]),
         admin_role_id=admin_role_id,
     )
+    detail = await db_client.get(f"{USERS}/{peer['id']}")
+    lock_version = detail.json()["lock_version"]
+
+    status_ok = await db_client.patch(
+        f"{USERS}/{peer['id']}",
+        headers={"If-Match": str(lock_version)},
+        json={"status": "INACTIVE", "lock_version": lock_version},
+    )
+    assert status_ok.status_code == 200, status_ok.text
+    assert status_ok.json()["status"] == "INACTIVE"
+
+    peer2 = await _create_user(db_client)
+    await _assign_admin(
+        db_session_factory,
+        user_id=uuid.UUID(peer2["id"]),
+        admin_role_id=admin_role_id,
+    )
+    peer2_detail = await db_client.get(f"{USERS}/{peer2['id']}")
+    role_ok = await db_client.put(
+        f"{USERS}/{peer2['id']}/roles",
+        headers={"If-Match": str(peer2_detail.json()["lock_version"])},
+        json={"role_ids": []},
+    )
+    assert role_ok.status_code == 200, role_ok.text
+    assert role_ok.json() == []
+
+
+@pytest.mark.asyncio
+async def test_inactive_admin_does_not_count_toward_active_admins(
+    db_client: AsyncClient,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    admin_role_id = await _ensure_admin_role(db_session_factory)
+    actor_id = await _actor_user_id(db_client)
+    inactive = await _create_user(db_client, status=UserStatus.INACTIVE.value)
     await _assign_admin(
         db_session_factory,
         user_id=uuid.UUID(inactive["id"]),
         admin_role_id=admin_role_id,
     )
-    detail = await db_client.get(f"{USERS}/{active['id']}")
-    blocked = await db_client.delete(
-        f"{USERS}/{active['id']}",
+    # Actor remains the only ACTIVE ADMIN; self-demote still protected.
+    detail = await db_client.get(f"{USERS}/{actor_id}")
+    blocked = await db_client.put(
+        f"{USERS}/{actor_id}/roles",
         headers={"If-Match": str(detail.json()["lock_version"])},
+        json={"role_ids": []},
     )
     assert blocked.status_code == 409
     assert blocked.json()["error"]["code"] == "USER_LAST_ADMIN_PROTECTED"

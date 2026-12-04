@@ -399,6 +399,10 @@ class ScheduleService:
         )
 
     async def create(self, data: ScheduleCreate, *, owner_id: uuid.UUID) -> Schedule:
+        from app.services.admin_authz import AdminAuthorization
+
+        # Serialize against User soft-delete so deleted owners cannot gain new Schedules.
+        await AdminAuthorization(self._session).lock_user_for_ownership(owner_id)
         await self._assert_manage(owner_id)
 
         overlap = (

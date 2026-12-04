@@ -25,9 +25,11 @@ export interface CsrfTokenResponse {
   csrf_token: string;
 }
 
-/** GET /auth/permissions — effective Role permission codes for the session user. */
+/** GET /auth/permissions — effective Role permission / role codes for the session user. */
 export interface EffectivePermissionsResponse {
   permission_codes: string[];
+  /** Live Role codes (e.g. ADMIN). Not a Permission catalog entry. */
+  role_codes?: string[];
 }
 
 export interface LoginRequest {

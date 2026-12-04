@@ -171,7 +171,9 @@ deleted_at (soft delete; Mutable Resource)
 User soft delete (OPS-USER-01):
 
 - `deleted_at`만 설정한다. hard delete / cascade로 Execution·Approval·Audit 이력을 지우지 않는다.
-- soft-deleted `username` / `email`은 재사용할 수 없다(행 보존 + 등록/수정 시 전체 행 검사).
+- soft-deleted `username`은 재사용할 수 없다(행 보존 + UNIQUE + 등록 시 전체 행 검사). email 계약은 기존과 동일하다.
+- `/users`·`/roles`·`/permissions` 관리 API는 live ACTIVE User + Role `ADMIN` membership이 필요하다(신규 Permission 코드 없음).
+- 마지막 ACTIVE ADMIN 보호는 삭제뿐 아니라 상태 변경·ADMIN Role 회수에도 적용한다.
 - 삭제 TX에서 해당 User의 활성 Session을 폐기하고, `user_roles`와 직접 `resource_grants`만 회수한다.
 - 소유 Agent/Workflow, Schedule, 진행 중 Execution 등 운영 의존성이 있으면 삭제하지 않는다.
 

@@ -30,6 +30,8 @@ export interface AuthState {
   error: ApiError | null;
   /** Effective formal permission codes from GET /auth/permissions. */
   permissions: readonly string[];
+  /** Live Role codes from GET /auth/permissions (ADMIN menu UX). */
+  roleCodes: readonly string[];
 }
 
 export interface AuthContextValue extends AuthState {
@@ -39,6 +41,8 @@ export interface AuthContextValue extends AuthState {
   clearSessionLocal: () => void;
   /** UX helper — Backend authorization remains authoritative. */
   hasPermission: (permission: Permission) => boolean;
+  /** UX helper for ADMIN Role membership (OPS-USER-01). Backend remains authoritative. */
+  isAdmin: () => boolean;
 }
 
 export const AuthContext = createContext<AuthContextValue | null>(null);
@@ -49,11 +53,19 @@ const initialState: AuthState = {
   user: null,
   error: null,
   permissions: [],
+  roleCodes: [],
 };
 
-async function loadPermissions(signal?: AbortSignal): Promise<readonly string[]> {
+const ADMIN_ROLE_CODE = 'ADMIN';
+
+async function loadAuthz(
+  signal?: AbortSignal,
+): Promise<{ permissions: readonly string[]; roleCodes: readonly string[] }> {
   const body = await getEffectivePermissions({ signal });
-  return Array.isArray(body.permission_codes) ? body.permission_codes : [];
+  return {
+    permissions: Array.isArray(body.permission_codes) ? body.permission_codes : [],
+    roleCodes: Array.isArray(body.role_codes) ? body.role_codes : [],
+  };
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
@@ -70,6 +82,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       user: null,
       error: null,
       permissions: [],
+      roleCodes: [],
     });
   }, []);
 
@@ -80,8 +93,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const applyAuthenticated = useCallback(
     async (session: AuthSession, gen: number, signal?: AbortSignal) => {
       let permissions: readonly string[] = [];
+      let roleCodes: readonly string[] = [];
       try {
-        permissions = await loadPermissions(signal);
+        const authz = await loadAuthz(signal);
+        permissions = authz.permissions;
+        roleCodes = authz.roleCodes;
       } catch (error) {
         if (signal?.aborted || isAbortError(error)) return;
         if (isApiError(error) && error.status === 401 && error.code === 'AUTH_SESSION_INVALID') {
@@ -89,8 +105,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           clearToUnauthenticated();
           return;
         }
-        // Fail closed for gated UX: keep session, empty permissions.
+        // Fail closed for gated UX: keep session, empty permissions/roles.
         permissions = [];
+        roleCodes = [];
       }
       if (gen !== bootstrapGen.current || signal?.aborted) return;
       setState({
@@ -99,6 +116,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         user: session.user,
         error: null,
         permissions,
+        roleCodes,
       });
     },
     [clearToUnauthenticated],
@@ -136,6 +154,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
               retryable: true,
             }),
         permissions: [],
+        roleCodes: [],
       });
     }
   }, [applyAuthenticated, clearToUnauthenticated]);
@@ -168,6 +187,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                 retryable: true,
               }),
           permissions: [],
+          roleCodes: [],
         });
       }
     })();
@@ -189,8 +209,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       clearCsrfCache();
       const gen = ++bootstrapGen.current;
       let permissions: readonly string[] = [];
+      let roleCodes: readonly string[] = [];
       try {
-        permissions = await loadPermissions();
+        const authz = await loadAuthz();
+        permissions = authz.permissions;
+        roleCodes = authz.roleCodes;
       } catch (error) {
         if (isApiError(error) && error.status === 401 && error.code === 'AUTH_SESSION_INVALID') {
           if (gen === bootstrapGen.current) {
@@ -198,8 +221,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           }
           throw error;
         }
-        // Fail closed for gated UX: keep session, empty permissions.
+        // Fail closed for gated UX: keep session, empty permissions/roles.
         permissions = [];
+        roleCodes = [];
       }
       if (gen !== bootstrapGen.current) return session;
       setState({
@@ -208,6 +232,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         user: session.user,
         error: null,
         permissions,
+        roleCodes,
       });
       return session;
     },
@@ -232,6 +257,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [state.permissions],
   );
 
+  const isAdmin = useCallback(
+    () => state.status === 'authenticated'
+      && state.user?.status === 'ACTIVE'
+      && state.roleCodes.includes(ADMIN_ROLE_CODE),
+    [state.status, state.user?.status, state.roleCodes],
+  );
+
   const value = useMemo<AuthContextValue>(
     () => ({
       ...state,
@@ -240,8 +272,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       refreshSession,
       clearSessionLocal,
       hasPermission,
+      isAdmin,
     }),
-    [state, login, logout, refreshSession, clearSessionLocal, hasPermission],
+    [state, login, logout, refreshSession, clearSessionLocal, hasPermission, isAdmin],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

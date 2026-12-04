@@ -14,7 +14,7 @@ from app.bootstrap.approval_policy_manage import ADMIN_ROLE_CODE
 from app.core.errors import AppError
 from app.domain.enums import AuditActorType, AuditResult, ExecutionStatus, UserStatus
 from app.models.agent import Agent
-from app.models.auth import Role, User, UserRole
+from app.models.auth import Role, User
 from app.models.execution import Execution
 from app.models.schedule import Schedule
 from app.models.workflow import Workflow
@@ -23,6 +23,7 @@ from app.repositories.role import RoleRepository, UserRoleRepository
 from app.repositories.session import SessionRepository
 from app.repositories.user import UserRepository
 from app.schemas.auth import UserCreate, UserRoleReplaceRequest, UserUpdate
+from app.services.admin_authz import AdminAuthorization
 
 _ACTIVE_EXECUTION_STATUSES = (
     ExecutionStatus.CREATED.value,
@@ -42,6 +43,7 @@ class UserService:
         self._user_roles = UserRoleRepository(session)
         self._sessions = SessionRepository(session)
         self._grants = ResourceGrantRepository(session)
+        self._admin = AdminAuthorization(session)
 
     async def _require(self, user_id: uuid.UUID) -> User:
         user = await self._users.get(user_id)
@@ -60,35 +62,19 @@ class UserService:
             status_code=status.HTTP_409_CONFLICT,
         )
 
-    async def _assert_identity_available(
-        self,
-        *,
-        username: str | None = None,
-        email: str | None = None,
-        exclude_id: uuid.UUID | None = None,
+    async def _assert_username_available(
+        self, username: str, *, exclude_id: uuid.UUID | None = None
     ) -> None:
-        """Reject username/email reuse including soft-deleted rows."""
-        if username is not None and await self._users.username_taken(
-            username, exclude_id=exclude_id
-        ):
+        """Reject username reuse including soft-deleted rows."""
+        if await self._users.username_taken(username, exclude_id=exclude_id):
             raise AppError(
                 code="RESOURCE_CONFLICT",
                 message="username is already in use.",
                 status_code=status.HTTP_409_CONFLICT,
             )
-        if email is not None and await self._users.email_taken(
-            email, exclude_id=exclude_id
-        ):
-            raise AppError(
-                code="RESOURCE_CONFLICT",
-                message="email is already in use.",
-                status_code=status.HTTP_409_CONFLICT,
-            )
 
     async def create(self, data: UserCreate) -> User:
-        await self._assert_identity_available(
-            username=data.username, email=data.email
-        )
+        await self._assert_username_available(data.username)
         try:
             user = await self._users.create(
                 username=data.username,
@@ -132,9 +118,16 @@ class UserService:
         user_id: uuid.UUID,
         data: UserUpdate,
         *,
+        actor_id: uuid.UUID,
         expected_lock_version: int,
     ) -> User:
-        user = await self._users.lock_for_update(user_id)
+        active_admins = await self._admin.lock_active_admin_users()
+        await self._admin.require_admin(actor_id)
+
+        admin_by_id = {row.id: row for row in active_admins}
+        user = admin_by_id.get(user_id)
+        if user is None:
+            user = await self._users.lock_for_update(user_id)
         if user is None:
             raise AppError(
                 code="NOT_FOUND",
@@ -148,10 +141,17 @@ class UserService:
         payload = data.model_dump(exclude_unset=True, exclude={"lock_version"})
         if "status" in payload and payload["status"] is not None:
             payload["status"] = str(payload["status"])
-        if "email" in payload and payload["email"] is not None:
-            await self._assert_identity_available(
-                email=str(payload["email"]), exclude_id=user_id
-            )
+
+        next_status = str(payload.get("status", user.status))
+        would_remain_admin = (
+            user_id in admin_by_id and next_status == UserStatus.ACTIVE.value
+        )
+        self._admin.assert_not_last_active_admin(
+            target_user_id=user_id,
+            active_admins=active_admins,
+            would_remain_admin=would_remain_admin,
+        )
+
         if not payload:
             await self._session.commit()
             return user
@@ -184,9 +184,17 @@ class UserService:
         user_id: uuid.UUID,
         data: UserRoleReplaceRequest,
         *,
+        actor_id: uuid.UUID | None = None,
         expected_lock_version: int,
     ) -> list[Role]:
-        user = await self._users.lock_for_update(user_id)
+        active_admins = await self._admin.lock_active_admin_users()
+        if actor_id is not None:
+            await self._admin.require_admin(actor_id)
+
+        admin_by_id = {row.id: row for row in active_admins}
+        user = admin_by_id.get(user_id)
+        if user is None:
+            user = await self._users.lock_for_update(user_id)
         if user is None:
             raise AppError(
                 code="NOT_FOUND",
@@ -205,6 +213,7 @@ class UserService:
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             )
 
+        desired_roles: list[Role] = []
         for role_id in unique_ids:
             role = await self._roles.get(role_id)
             if role is None:
@@ -214,9 +223,20 @@ class UserService:
                     message=f"role_id {role_id} does not exist.",
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 )
+            desired_roles.append(role)
 
         current_ids = set(await self._user_roles.list_role_ids(user_id))
         desired_ids = set(unique_ids)
+        keeps_admin_role = any(role.code == ADMIN_ROLE_CODE for role in desired_roles)
+        would_remain_admin = (
+            user.status == UserStatus.ACTIVE.value and keeps_admin_role
+        )
+        self._admin.assert_not_last_active_admin(
+            target_user_id=user_id,
+            active_admins=active_admins,
+            would_remain_admin=would_remain_admin,
+        )
+
         if current_ids == desired_ids:
             await self._session.commit()
             return await self._user_roles.list_roles(user_id)
@@ -250,9 +270,11 @@ class UserService:
                 status_code=status.HTTP_409_CONFLICT,
             )
 
-        # Lock ACTIVE ADMIN rows first (ordered by id) so concurrent last-admin
-        # deletes serialize without lock-order inversion, then lock the target.
-        active_admins = await self._lock_active_admin_users()
+        # Lock ACTIVE ADMIN rows first (ordered by id), re-verify actor, then
+        # lock the target when it is not already covered.
+        active_admins = await self._admin.lock_active_admin_users()
+        await self._admin.require_admin(actor_id)
+
         admin_by_id = {row.id: row for row in active_admins}
         user = admin_by_id.get(user_id)
         if user is None:
@@ -267,13 +289,11 @@ class UserService:
             await self._session.rollback()
             self._raise_version_conflict()
 
-        if user_id in admin_by_id and len(admin_by_id) <= 1:
-            raise AppError(
-                code="USER_LAST_ADMIN_PROTECTED",
-                message="Cannot delete the last ACTIVE ADMIN user.",
-                status_code=status.HTTP_409_CONFLICT,
-                details=[{"dependency": "ACTIVE_ADMIN", "count": 1}],
-            )
+        self._admin.assert_not_last_active_admin(
+            target_user_id=user_id,
+            active_admins=active_admins,
+            would_remain_admin=False,
+        )
         await self._assert_no_operational_dependencies(user_id)
 
         before = {
@@ -298,6 +318,9 @@ class UserService:
             await self._session.rollback()
             self._raise_version_conflict()
 
+        # Catch races where owned resources appeared after the first check.
+        await self._assert_no_operational_dependencies(user_id)
+
         await AuditWriter(self._session).append(
             actor_type=AuditActorType.USER,
             actor_id=str(actor_id),
@@ -316,28 +339,6 @@ class UserService:
             reason="admin_soft_delete",
         )
         await self._session.commit()
-
-    async def _lock_active_admin_users(self) -> list[User]:
-        """Lock live ACTIVE users holding Role ADMIN in stable id order."""
-        return list(
-            (
-                await self._session.execute(
-                    select(User)
-                    .join(UserRole, UserRole.user_id == User.id)
-                    .join(Role, Role.id == UserRole.role_id)
-                    .where(
-                        User.deleted_at.is_(None),
-                        User.status == UserStatus.ACTIVE.value,
-                        Role.code == ADMIN_ROLE_CODE,
-                        Role.deleted_at.is_(None),
-                    )
-                    .order_by(User.id.asc())
-                    .with_for_update()
-                )
-            )
-            .scalars()
-            .all()
-        )
 
     async def _assert_no_operational_dependencies(self, user_id: uuid.UUID) -> None:
         blockers: list[dict[str, object]] = []

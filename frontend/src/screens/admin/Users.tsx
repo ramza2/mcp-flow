@@ -16,7 +16,8 @@ const PAGE_SIZE = 20;
 
 export default function Users() {
   const navigate = useNavigate();
-  const { user: currentUser } = useAuth();
+  const { user: currentUser, isAdmin } = useAuth();
+  const canManageUsers = isAdmin();
   const [page, setPage] = useState(1);
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [total, setTotal] = useState(0);
@@ -84,13 +85,20 @@ export default function Users() {
       label: '',
       render: user => {
         const self = isSelfUser(user.id, currentUser?.id);
+        const disabled = self || !canManageUsers;
         return (
           <div className="flex justify-end" onClick={event => event.stopPropagation()}>
             <Button
               size="sm"
               variant="danger"
-              disabled={self}
-              title={self ? '자기 자신은 삭제할 수 없습니다.' : '사용자 삭제'}
+              disabled={disabled}
+              title={
+                !canManageUsers
+                  ? 'ADMIN 역할이 필요합니다.'
+                  : self
+                    ? '자기 자신은 삭제할 수 없습니다.'
+                    : '사용자 삭제'
+              }
               onClick={() => {
                 setFeedback(null);
                 setPendingDelete(user);
