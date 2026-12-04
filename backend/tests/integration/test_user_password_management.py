@@ -443,24 +443,6 @@ async def test_pg_login_identity_map_refreshes_after_concurrent_reset(
     lookup_done = asyncio.Event()
     reset_committed = asyncio.Event()
 
-    original_lock = UserRepository.lock_for_update
-
-    async def gated_lock(
-        self: UserRepository, user_id: uuid.UUID
-    ) -> User | None:
-        # Gate only the login path: get_by_username already placed the User in
-        # this Session's identity map. Reset locks a cold Session and must not wait.
-        already_loaded = any(
-            isinstance(obj, User) and getattr(obj, "id", None) == user_id
-            for obj in list(self._session.identity_map.values())
-        )
-        if already_loaded:
-            lookup_done.set()
-            await reset_committed.wait()
-        return await original_lock(self, user_id)
-
-    monkeypatch.setattr(UserRepository, "lock_for_update", gated_lock)
-
     async with integration_session_factory() as setup:
         actor_id = await _seed_admin(setup)
         target = await UserService(setup).create(
@@ -478,8 +460,26 @@ async def test_pg_login_identity_map_refreshes_after_concurrent_reset(
         username = target.username
         lock_version = int(target.lock_version)
 
+    # Install the gate only after fixture setup, and scope it to the login TX.
+    original_lock = UserRepository.lock_for_update
+    login_session: AsyncSession | None = None
+
+    async def gated_lock(self: UserRepository, user_id: uuid.UUID) -> User | None:
+        if self._session is login_session and user_id == target_id:
+            assert any(
+                isinstance(obj, User) and obj.id == user_id
+                for obj in self._session.identity_map.values()
+            ), "Login must have the pre-reset User loaded."
+            lookup_done.set()
+            await asyncio.wait_for(reset_committed.wait(), timeout=30)
+        return await original_lock(self, user_id)
+
+    monkeypatch.setattr(UserRepository, "lock_for_update", gated_lock)
+
     async def login_side() -> str:
+        nonlocal login_session
         async with integration_session_factory() as session:
+            login_session = session
             try:
                 await AuthenticationService(session, settings).login(
                     username=username, password=OLD_PASSWORD
@@ -489,7 +489,7 @@ async def test_pg_login_identity_map_refreshes_after_concurrent_reset(
                 return exc.code
 
     async def reset_side() -> str:
-        await lookup_done.wait()
+        await asyncio.wait_for(lookup_done.wait(), timeout=30)
         async with integration_session_factory() as session:
             try:
                 await UserService(session).reset_password(
@@ -504,7 +504,7 @@ async def test_pg_login_identity_map_refreshes_after_concurrent_reset(
                 reset_committed.set()
                 return exc.code
 
-    results = await asyncio.gather(login_side(), reset_side())
+    results = await asyncio.wait_for(asyncio.gather(login_side(), reset_side()), timeout=60)
     assert results == ["AUTH_INVALID_CREDENTIALS", "reset"]
 
     async with integration_session_factory() as session:
