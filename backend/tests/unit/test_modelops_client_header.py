@@ -8,13 +8,19 @@ from dataclasses import replace
 
 import httpx
 import pytest
+from app.core.secrets import ResolvedSecret
 from app.model_provider.client import (
     EmbeddingConnectionTarget,
     LLMConnectionTarget,
     ModelProviderClient,
 )
-from app.core.secrets import ResolvedSecret
-from app.model_provider.errors import AUTH, CREDENTIAL_UNAVAILABLE, HTTP, PROTOCOL, ModelProviderError
+from app.model_provider.errors import (
+    AUTH,
+    CREDENTIAL_UNAVAILABLE,
+    HTTP,
+    PROTOCOL,
+    ModelProviderError,
+)
 from app.model_provider.openai_compatible import (
     OPENAI_COMPATIBLE_PROVIDER,
     OpenAICompatibleAdapter,
