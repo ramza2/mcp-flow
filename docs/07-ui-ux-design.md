@@ -853,6 +853,8 @@ Secret 원문은 표시하지 않는다.
 
 OPS-MODEL-01A: 목록/상세 화면은 기존 실제 GET LLM·Embedding API로 조회한다. 탭별 페이지네이션, 로딩/빈 결과/권한 오류/재시도, 정확한 UUID 상세 조회를 제공하며 Mock 대체 표시를 금지한다. Profile Secret 참조는 존재 여부만 표시하고 Gateway 환경변수 인증이나 연결 성공으로 해석하지 않는다. 이번 단계는 조회 전용이며 등록·수정·활성화 및 연결 테스트 UI는 후속 구현 대상이다. 시간 지연 기반 가짜 연결 성공은 제거한다. 기존 ADMIN 라우트/권한과 Agent 편집의 GET 계약은 유지한다.
 
+OPS-MODEL-01B1: 기존 ADMIN POST/PATCH로 LLM·Embedding 프로필의 기본 설정을 등록·수정한다. 생성 시 Embedding은 서버 계약대로 비활성이다. 편집은 변경 필드만 전송하고 If-Match에 조회한 lock_version을 사용한다. 확인 체크 후에만 저장하고, 버전 충돌·결과 불확정 시 재전송하지 않고 최신 조회를 안내한다. Secret 원문 및 Gateway Key는 입력/표시하지 않으며 기존 Secret UUID 참조만 명시적으로 유지·해제·지정한다. 기존 LLM parameters는 보존한다. 활성 Tool 검색 Embedding은 이름·요청 제한 시간만 편집할 수 있도록 UI에서 제한하여 인덱스 재생성 및 추론을 유발하는 변경을 후속 단계로 분리한다(서버 권한·계약 변경 없음). 활성화·연결 테스트·고급 파라미터 편집은 후속 단계로 남긴다.
+
 ---
 
 # 22. External Discovery / Factory UX

@@ -34,3 +34,38 @@ export function getLLMProfile(id: string, signal?: AbortSignal) {
 export function getEmbeddingProfile(id: string, signal?: AbortSignal) {
   return apiRequest<EmbeddingProfileDto>(`/model-profiles/embeddings/${encodeURIComponent(id)}`, { signal });
 }
+
+/** Existing ADMIN mutation endpoints. The shared client handles session/CSRF. */
+export interface ModelProfileWriteFields {
+  name: string;
+  provider: string;
+  model: string;
+  base_url: string;
+  credential_secret_id?: string | null;
+  request_timeout_ms: number | null;
+}
+
+export interface EmbeddingProfileWriteFields extends ModelProfileWriteFields {
+  dimension: number;
+  distance_metric: string;
+}
+
+export function createLLMProfile(body: ModelProfileWriteFields) {
+  return apiRequest<LLMProfileDto>('/model-profiles/llm', { method: 'POST', body });
+}
+
+export function createEmbeddingProfile(body: EmbeddingProfileWriteFields) {
+  return apiRequest<EmbeddingProfileDto>('/model-profiles/embeddings', { method: 'POST', body });
+}
+
+export function updateLLMProfile(id: string, version: number, body: Partial<ModelProfileWriteFields>) {
+  return apiRequest<LLMProfileDto>(`/model-profiles/llm/${encodeURIComponent(id)}`, {
+    method: 'PATCH', headers: { 'If-Match': String(version) }, body,
+  });
+}
+
+export function updateEmbeddingProfile(id: string, version: number, body: Partial<EmbeddingProfileWriteFields>) {
+  return apiRequest<EmbeddingProfileDto>(`/model-profiles/embeddings/${encodeURIComponent(id)}`, {
+    method: 'PATCH', headers: { 'If-Match': String(version) }, body,
+  });
+}
