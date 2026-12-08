@@ -92,7 +92,7 @@ function ModelProfilesContent({ kind, changeKind }: { kind: Kind; changeKind: (i
         tabs={<TabBar tabs={[{ id: 'llm', label: 'LLM Profiles' }, { id: 'embedding', label: 'Embedding Profiles' }]}
           activeTab={kind} onChange={changeKind} />} />
       <div className="p-6 space-y-4">
-        <InlineAlert type="info" message="등록·수정은 실제 설정을 변경합니다. 연결 테스트는 상세 화면에서 명시적으로 실행할 수 있습니다. Tool 검색 활성화는 제공하지 않습니다. Profile Secret 참조 여부는 Gateway 환경변수 인증 설정이나 연결 성공을 의미하지 않습니다." />
+        <InlineAlert type="info" message="등록·수정은 실제 설정을 변경합니다. 연결 테스트는 상세 화면에서 명시적으로 실행할 수 있습니다. 비활성 Embedding 프로필의 검색용 활성화는 상세 화면에서 운영 영향을 확인한 뒤 실행합니다. Profile Secret 참조 여부는 Gateway 환경변수 인증 설정이나 연결 성공을 의미하지 않습니다." />
         <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
           <ProfileList key={`${kind}:${refresh}`} kind={kind} />
         </div>
