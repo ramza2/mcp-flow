@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Dialog from '../../components/ui/Dialog';
 import Button from '../../components/ui/Button';
 import { InlineAlert } from '../../components/ui/EmptyState';
@@ -18,6 +18,8 @@ export default function ModelProfileFormDialog({ kind, profile, onClose, onSaved
   const [blocked, setBlocked] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const inFlight = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const active = isActiveEmbedding(profile);
   const label = kind === 'embedding' ? 'Embedding' : 'LLM';
   const change = <K extends keyof ProfileForm>(key: K, value: ProfileForm[K]) => {
@@ -55,8 +57,9 @@ export default function ModelProfileFormDialog({ kind, profile, onClose, onSaved
         saved = plan.kind === 'llm' ? await updateLLMProfile(profile.id, profile.lock_version, plan.body) :
           await updateEmbeddingProfile(profile.id, profile.lock_version, plan.body);
       }
-      onSaved(saved);
+      if (mounted.current) onSaved(saved);
     } catch (err) {
+      if (!mounted.current) return;
       const status = isApiError(err) ? err.status : 0;
       const code = isApiError(err) ? err.code : '';
       if (status === 409 && code === 'RESOURCE_VERSION_CONFLICT') {
@@ -75,7 +78,7 @@ export default function ModelProfileFormDialog({ kind, profile, onClose, onSaved
       setConfirmed(false);
     } finally {
       inFlight.current = false;
-      setBusy(false);
+      if (mounted.current) setBusy(false);
     }
   }
 

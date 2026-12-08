@@ -62,6 +62,28 @@ describe('Live model profile read-only UI', () => {
     ]);
   });
 
+  it('opens the correct create and edit dialogs without writes; protects active embedding fields', async () => {
+    const fetchMock = stub();
+    renderAt('/admin/model-profiles?type=embedding');
+    expect(await screen.findByRole('link', { name: embedding.name })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '새 프로필' }));
+    expect(screen.getByRole('heading', { name: 'Embedding 프로필 등록' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '저장' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: '취소' }));
+    fireEvent.click(screen.getByRole('link', { name: embedding.name }));
+    expect(await screen.findByRole('heading', { name: embedding.name })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '편집' }));
+    expect(screen.getByRole('heading', { name: 'Embedding 프로필 수정' })).toBeInTheDocument();
+    expect(screen.getByLabelText('모델명')).toBeDisabled();
+    expect(screen.getByLabelText('차원')).toBeDisabled();
+    expect(screen.getByLabelText('Base URL')).toBeDisabled();
+    expect(screen.getByLabelText('이름')).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: '취소' }));
+    expect(fetchMock.mock.calls.map(c => c[0].split('?')[0])).toEqual([
+      root + '/embeddings', root + '/embeddings/' + embedding.id,
+    ]);
+  });
+
   it('supports an existing untyped embedding detail URL using only NOT_FOUND fallback', async () => {
     const fetchMock = stub();
     renderAt('/admin/model-profiles/' + embedding.id);
