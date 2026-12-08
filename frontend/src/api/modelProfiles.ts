@@ -92,3 +92,12 @@ export function testEmbeddingProfileConnection(id: string, signal?: AbortSignal)
     `/model-profiles/embeddings/${encodeURIComponent(id)}/connection-tests`, { method: 'POST', signal },
   );
 }
+
+/** Switch Tool-search embedding configuration. May enqueue background rebuilds. */
+export function activateEmbeddingProfileForTools(id: string, version: number) {
+  return apiRequest<EmbeddingProfileDto>(
+    `/model-profiles/embeddings/${encodeURIComponent(id)}/activate-for-tools`, {
+      method: 'POST', headers: { 'If-Match': String(version) },
+    },
+  );
+}

@@ -4,6 +4,7 @@ import PageHeader from '../../components/ui/PageHeader';
 import Button from '../../components/ui/Button';
 import ModelProfileFormDialog from './ModelProfileFormDialog';
 import ModelProfileConnectionDialog from './ModelProfileConnectionDialog';
+import EmbeddingActivationDialog from './EmbeddingActivationDialog';
 import { EmptyState, ErrorState, InlineAlert, LoadingSkeleton, PermissionDenied } from '../../components/ui/EmptyState';
 import { getLLMProfile, getEmbeddingProfile } from '../../api/modelProfiles';
 import { isApiError } from '../../api/client';
@@ -30,6 +31,7 @@ function ProfileDetail({ id, type }: { id: string; type: string | null }) {
   const [retry, setRetry] = useState(0);
   const [editing, setEditing] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [activating, setActivating] = useState(false);
   const [saved, setSaved] = useState(false);
   useEffect(() => {
     const controller = new AbortController();
@@ -48,8 +50,10 @@ function ProfileDetail({ id, type }: { id: string; type: string | null }) {
     <div>
       <PageHeader title={profile?.name ?? '모델 프로필 상세'}
         actions={profile && <>
-          <Button variant="outline" disabled={editing || testing} onClick={() => setTesting(true)}>연결 테스트</Button>
-          <Button variant="outline" disabled={editing || testing} onClick={() => { setSaved(false); setEditing(true); }}>편집</Button>
+          {'dimension' in profile && profile.is_active_for_tools === false &&
+            <Button variant="outline" disabled={editing || testing || activating} onClick={() => setActivating(true)}>Tool 검색용 활성화</Button>}
+          <Button variant="outline" disabled={editing || testing || activating} onClick={() => setTesting(true)}>연결 테스트</Button>
+          <Button variant="outline" disabled={editing || testing || activating} onClick={() => { setSaved(false); setEditing(true); }}>편집</Button>
         </>}
         breadcrumbs={[{ label: '모델 설정', to: `/admin/model-profiles?type=${kind === 'embedding' ? 'embedding' : 'llm'}` },
           { label: '상세' }]} />
@@ -60,7 +64,10 @@ function ProfileDetail({ id, type }: { id: string; type: string | null }) {
             onRetry={() => { setError(null); setRetry(n => n + 1); }} /> :
           !profile ? <div role="status" aria-label="모델 프로필 조회 중"><LoadingSkeleton /></div> :
           <>
-            <InlineAlert type="info" message="등록 상태는 연결 성공을 의미하지 않습니다. 연결 테스트는 명시적으로 실행한 경우에만 수행하며, Tool 검색 활성화는 제공하지 않습니다." />
+            <InlineAlert type="info" message="등록 상태와 검색용 활성 상태는 연결 성공 또는 인덱스 준비 완료를 의미하지 않습니다. 연결 테스트는 명시적으로 실행한 경우에만 수행합니다." />
+            {'dimension' in profile && <InlineAlert type="info" message={profile.is_active_for_tools
+              ? '현재 Tool 검색에 활성화된 프로필입니다. 재활성화 및 주요 검색 설정 변경은 제공하지 않습니다.'
+              : '검색용 활성화는 기존 활성 프로필을 전환하며 재생성 작업을 예약할 수 있습니다. 연결·차원 검증 및 운영 승인을 먼저 확인하세요.'} />}
             {saved && <div role="status"><InlineAlert type="info" message="프로필을 저장했습니다." /></div>}
             <dl className="bg-white rounded-xl border border-slate-200 p-4 space-y-3 text-sm break-all">
               <Row label="유형">{kind === 'embedding' ? 'Embedding' : 'LLM'}</Row>
@@ -82,6 +89,12 @@ function ProfileDetail({ id, type }: { id: string; type: string | null }) {
             </dl>
           </>}
       </div>
+      {activating && profile && 'dimension' in profile &&
+        <EmbeddingActivationDialog key={`${profile.id}:${profile.lock_version}`} profile={profile}
+          onClose={refresh => {
+            setActivating(false);
+            if (refresh) { setSaved(false); setProfile(null); setRetry(n => n + 1); }
+          }} />}
       {testing && profile && <ModelProfileConnectionDialog key={`${profile.id}:${profile.lock_version}`} profile={profile}
         onClose={() => setTesting(false)} />}
       {editing && profile && <ModelProfileFormDialog kind={'dimension' in profile ? 'embedding' : 'llm'} profile={profile}
