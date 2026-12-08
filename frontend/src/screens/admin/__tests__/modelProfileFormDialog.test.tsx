@@ -85,6 +85,28 @@ describe('model profile dialog mutations', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    { kind: 'llm' as const, name: '', url: 'https://gateway.test/v1', timeout: '', dimension: '', message: '이름은 1~255자로 입력하세요.' },
+    { kind: 'llm' as const, name: 'Synthetic', url: 'invalid-url', timeout: '', dimension: '', message: 'Base URL은 인증정보·쿼리·fragment 없는 HTTP(S) 주소로 입력하세요.' },
+    { kind: 'llm' as const, name: 'Synthetic', url: 'https://example.invalid/v1', timeout: '-1', dimension: '', message: '요청 제한 시간은 1000~300000 ms의 정수로 입력하세요.' },
+    { kind: 'embedding' as const, name: 'Synthetic', url: 'https://example.invalid/v1', timeout: '', dimension: '-1', message: '차원은 양의 정수로 입력하세요.' },
+  ])('rejects invalid $kind input before any fetch: $message', async ({ kind, name, url, timeout, dimension, message }) => {
+    const fetchMock = vi.fn().mockRejectedValue(new Error('No network allowed'));
+    const onSaved = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    setCachedCsrfTokenForTests('csrf-test');
+    render(<ModelProfileFormDialog kind={kind} onClose={vi.fn()} onSaved={onSaved} />);
+    fireEvent.change(screen.getByLabelText('이름'), { target: { value: name } });
+    fireEvent.change(screen.getByLabelText('모델명'), { target: { value: 'synthetic-model' } });
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: url } });
+    fireEvent.change(screen.getByLabelText('요청 제한 시간 (ms)'), { target: { value: timeout } });
+    if (kind === 'embedding') fireEvent.change(screen.getByLabelText('차원'), { target: { value: dimension } });
+    confirm(); save();
+    expect(await screen.findByText(message)).toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(onSaved).not.toHaveBeenCalled();
+  });
+
   it('blocks repeated save when the result of a write is uncertain', async () => {
     const fetchMock = vi.fn().mockRejectedValue(new Error('lost response'));
     vi.stubGlobal('fetch', fetchMock);

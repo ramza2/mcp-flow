@@ -855,6 +855,8 @@ OPS-MODEL-01A: 목록/상세 화면은 기존 실제 GET LLM·Embedding API로 �
 
 OPS-MODEL-01B1: 기존 ADMIN POST/PATCH로 LLM·Embedding 프로필의 기본 설정을 등록·수정한다. 생성 시 Embedding은 서버 계약대로 비활성이다. 편집은 변경 필드만 전송하고 If-Match에 조회한 lock_version을 사용한다. 확인 체크 후에만 저장하고, 버전 충돌·결과 불확정 시 재전송하지 않고 최신 조회를 안내한다. Secret 원문 및 Gateway Key는 입력/표시하지 않으며 기존 Secret UUID 참조만 명시적으로 유지·해제·지정한다. 기존 LLM parameters는 보존한다. 활성 Tool 검색 Embedding은 이름·요청 제한 시간만 편집할 수 있도록 UI에서 제한하여 인덱스 재생성 및 추론을 유발하는 변경을 후속 단계로 분리한다(서버 권한·계약 변경 없음). 활성화·연결 테스트·고급 파라미터 편집은 후속 단계로 남긴다.
 
+OPS-MODEL-01B2: ADMIN 상세 화면에서 확인 체크 후 기존 POST connection-tests를 명시적으로 실행한다. LLM은 모델 목록/ID 확인(대화 생성 아님), Embedding은 테스트 요청/차원 확인이다. 실제 저장된 프로필을 서버가 읽으며 응답에 버전이 없으므로 특정 조회 버전에 대한 증거로 해석하지 않는다. 결과는 이번 요청의 success/latency_ms/checked_at 및 허용된 오류 분류만 표시하고 원격 error_message 원문, 인증정보, 벡터는 표시하지 않는다. HTTP 200 + success=false는 실패이며 불완전·불일치 응답은 성공 처리하지 않는다. 자동 실행/자동 재검사/등록 상태 변경/활성화 없음. 기존 CSRF·ADMIN 계약 유지. 운영 실호출은 별도 승인 및 Gateway 준비 확인 후 수행한다. OPS-MODEL-01B1 잔여 입력 검증은 합성 UI 테스트에서 네 가지 잘못된 입력의 저장 클릭 후 오류 및 fetch 0건을 검증한다.
+
 ---
 
 # 22. External Discovery / Factory UX
