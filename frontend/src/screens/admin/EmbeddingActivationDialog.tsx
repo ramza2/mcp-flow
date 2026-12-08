@@ -41,7 +41,9 @@ export default function EmbeddingActivationDialog({ profile, onClose }: {
       if (!response || response.id !== profile.id || response.is_active_for_tools !== true ||
           response.lock_version !== profile.lock_version + 1 ||
           response.model !== profile.model || response.provider !== profile.provider ||
-          response.dimension !== profile.dimension || response.base_url !== profile.base_url) {
+          response.dimension !== profile.dimension || response.base_url !== profile.base_url ||
+          response.distance_metric !== profile.distance_metric ||
+          response.credential_secret_id !== profile.credential_secret_id) {
         setError('활성화 결과를 확정할 수 없습니다. 닫고 최신 상태를 확인하세요. 자동으로 재실행하지 않습니다.');
       } else {
         setSuccess(true);
