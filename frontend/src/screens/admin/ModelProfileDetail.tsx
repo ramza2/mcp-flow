@@ -3,6 +3,7 @@ import { useParams, useSearchParams } from 'react-router';
 import PageHeader from '../../components/ui/PageHeader';
 import Button from '../../components/ui/Button';
 import ModelProfileFormDialog from './ModelProfileFormDialog';
+import ModelProfileConnectionDialog from './ModelProfileConnectionDialog';
 import { EmptyState, ErrorState, InlineAlert, LoadingSkeleton, PermissionDenied } from '../../components/ui/EmptyState';
 import { getLLMProfile, getEmbeddingProfile } from '../../api/modelProfiles';
 import { isApiError } from '../../api/client';
@@ -28,6 +29,7 @@ function ProfileDetail({ id, type }: { id: string; type: string | null }) {
   const [error, setError] = useState<number | null>(null);
   const [retry, setRetry] = useState(0);
   const [editing, setEditing] = useState(false);
+  const [testing, setTesting] = useState(false);
   const [saved, setSaved] = useState(false);
   useEffect(() => {
     const controller = new AbortController();
@@ -45,7 +47,10 @@ function ProfileDetail({ id, type }: { id: string; type: string | null }) {
   return (
     <div>
       <PageHeader title={profile?.name ?? '모델 프로필 상세'}
-        actions={profile && <Button variant="outline" onClick={() => { setSaved(false); setEditing(true); }}>편집</Button>}
+        actions={profile && <>
+          <Button variant="outline" disabled={editing || testing} onClick={() => setTesting(true)}>연결 테스트</Button>
+          <Button variant="outline" disabled={editing || testing} onClick={() => { setSaved(false); setEditing(true); }}>편집</Button>
+        </>}
         breadcrumbs={[{ label: '모델 설정', to: `/admin/model-profiles?type=${kind === 'embedding' ? 'embedding' : 'llm'}` },
           { label: '상세' }]} />
       <div className="p-6 space-y-4">
@@ -55,7 +60,7 @@ function ProfileDetail({ id, type }: { id: string; type: string | null }) {
             onRetry={() => { setError(null); setRetry(n => n + 1); }} /> :
           !profile ? <div role="status" aria-label="모델 프로필 조회 중"><LoadingSkeleton /></div> :
           <>
-            <InlineAlert type="info" message="실제 연결 테스트를 수행하지 않았으며 연결 성공 여부는 확인되지 않았습니다. Tool 검색 활성화는 제공하지 않습니다." />
+            <InlineAlert type="info" message="등록 상태는 연결 성공을 의미하지 않습니다. 연결 테스트는 명시적으로 실행한 경우에만 수행하며, Tool 검색 활성화는 제공하지 않습니다." />
             {saved && <div role="status"><InlineAlert type="info" message="프로필을 저장했습니다." /></div>}
             <dl className="bg-white rounded-xl border border-slate-200 p-4 space-y-3 text-sm break-all">
               <Row label="유형">{kind === 'embedding' ? 'Embedding' : 'LLM'}</Row>
@@ -77,6 +82,8 @@ function ProfileDetail({ id, type }: { id: string; type: string | null }) {
             </dl>
           </>}
       </div>
+      {testing && profile && <ModelProfileConnectionDialog key={`${profile.id}:${profile.lock_version}`} profile={profile}
+        onClose={() => setTesting(false)} />}
       {editing && profile && <ModelProfileFormDialog kind={'dimension' in profile ? 'embedding' : 'llm'} profile={profile}
         onClose={reload => { setEditing(false); if (reload) { setProfile(null); setRetry(n => n + 1); } }}
         onSaved={next => { setProfile(next); setEditing(false); setSaved(true); }} />}

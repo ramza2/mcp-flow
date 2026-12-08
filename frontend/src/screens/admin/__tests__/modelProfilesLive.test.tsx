@@ -56,7 +56,8 @@ describe('Live model profile read-only UI', () => {
     expect(await screen.findByRole('heading', { name: embedding.name })).toBeInTheDocument();
     expect(screen.getByText('1024')).toBeInTheDocument();
     expect(screen.queryByText(embedding.credential_secret_id)).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: '연결 테스트' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '연결 테스트' })).toBeInTheDocument();
+    expect(screen.queryByText('연결 테스트 성공: Embedding 응답 및 차원 확인.')).not.toBeInTheDocument();
     expect(fetchMock.mock.calls.map(c => c[0].split('?')[0])).toEqual([
       root + '/llm', root + '/embeddings', root + '/embeddings/' + embedding.id,
     ]);
@@ -82,6 +83,20 @@ describe('Live model profile read-only UI', () => {
     expect(fetchMock.mock.calls.map(c => c[0].split('?')[0])).toEqual([
       root + '/embeddings', root + '/embeddings/' + embedding.id,
     ]);
+  });
+
+  it('opens the connection dialog for the exact saved profile and cancels without a probe', async () => {
+    const fetchMock = stub();
+    renderAt('/admin/model-profiles/' + llm.id + '?type=llm');
+    expect(await screen.findByRole('heading', { name: llm.name })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '연결 테스트' }));
+    expect(screen.getByRole('heading', { name: '모델 연결 테스트' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '테스트 실행' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '편집' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: '취소' }));
+    expect(screen.queryByRole('heading', { name: '모델 연결 테스트' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '편집' })).toBeEnabled();
+    expect(fetchMock.mock.calls.map(c => c[0])).toEqual([root + '/llm/' + llm.id]);
   });
 
   it('supports an existing untyped embedding detail URL using only NOT_FOUND fallback', async () => {

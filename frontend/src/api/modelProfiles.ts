@@ -69,3 +69,26 @@ export function updateEmbeddingProfile(id: string, version: number, body: Partia
     method: 'PATCH', headers: { 'If-Match': String(version) }, body,
   });
 }
+
+/** Ephemeral provider probe result, not a persisted profile status. */
+export interface ModelProfileConnectionResult {
+  success: boolean;
+  latency_ms: number | null;
+  provider: string;
+  model: string;
+  checked_at: string;
+  error_code: string | null;
+  error_message: string | null;
+}
+
+export function testLLMProfileConnection(id: string, signal?: AbortSignal) {
+  return apiRequest<ModelProfileConnectionResult>(
+    `/model-profiles/llm/${encodeURIComponent(id)}/connection-tests`, { method: 'POST', signal },
+  );
+}
+
+export function testEmbeddingProfileConnection(id: string, signal?: AbortSignal) {
+  return apiRequest<ModelProfileConnectionResult>(
+    `/model-profiles/embeddings/${encodeURIComponent(id)}/connection-tests`, { method: 'POST', signal },
+  );
+}
