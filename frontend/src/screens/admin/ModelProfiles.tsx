@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
-import { Link, useSearchParams } from 'react-router';
+import { Link, useNavigate, useSearchParams } from 'react-router';
+import Button from '../../components/ui/Button';
+import ModelProfileFormDialog from './ModelProfileFormDialog';
 import PageHeader from '../../components/ui/PageHeader';
 import DataTable, { type Column } from '../../components/ui/DataTable';
 import Pagination from '../../components/ui/Pagination';
@@ -76,17 +78,31 @@ function ProfilePage({ kind, page, onPageChange }: {
 export default function ModelProfiles() {
   const [params, setParams] = useSearchParams();
   const kind: Kind = params.get('type') === 'embedding' ? 'embedding' : 'llm';
+  return <ModelProfilesContent key={kind} kind={kind} changeKind={id => setParams({ type: id })} />;
+}
+
+function ModelProfilesContent({ kind, changeKind }: { kind: Kind; changeKind: (id: string) => void }) {
+  const navigate = useNavigate();
+  const [creating, setCreating] = useState(false);
+  const [refresh, setRefresh] = useState(0);
   return (
     <div>
-      <PageHeader title="모델 설정" description="실제 등록된 LLM 및 Embedding 프로필을 조회합니다."
+      <PageHeader title="모델 설정" description="실제 등록된 LLM 및 Embedding 프로필을 조회하고 관리합니다."
+        actions={<Button onClick={() => setCreating(true)}>새 프로필</Button>}
         tabs={<TabBar tabs={[{ id: 'llm', label: 'LLM Profiles' }, { id: 'embedding', label: 'Embedding Profiles' }]}
-          activeTab={kind} onChange={id => setParams({ type: id })} />} />
+          activeTab={kind} onChange={changeKind} />} />
       <div className="p-6 space-y-4">
-        <InlineAlert type="info" message="현재 조회 전용입니다. 등록·수정·활성화 및 연결 테스트는 제공하지 않습니다. Profile Secret 참조 여부는 Gateway 환경변수 인증 설정이나 연결 성공을 의미하지 않습니다." />
+        <InlineAlert type="info" message="등록·수정은 실제 설정을 변경합니다. 연결 테스트와 Tool 검색 활성화는 제공하지 않습니다. Profile Secret 참조 여부는 Gateway 환경변수 인증 설정이나 연결 성공을 의미하지 않습니다." />
         <div className="bg-white rounded-xl border border-slate-200 overflow-hidden">
-          <ProfileList key={kind} kind={kind} />
+          <ProfileList key={`${kind}:${refresh}`} kind={kind} />
         </div>
       </div>
+      {creating && <ModelProfileFormDialog kind={kind}
+        onClose={reload => { setCreating(false); if (reload) setRefresh(n => n + 1); }}
+        onSaved={saved => {
+          setCreating(false);
+          navigate(`/admin/model-profiles/${encodeURIComponent(saved.id)}?type=${kind}`);
+        }} />}
     </div>
   );
 }

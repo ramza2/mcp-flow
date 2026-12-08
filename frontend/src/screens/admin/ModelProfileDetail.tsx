@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { useParams, useSearchParams } from 'react-router';
 import PageHeader from '../../components/ui/PageHeader';
+import Button from '../../components/ui/Button';
+import ModelProfileFormDialog from './ModelProfileFormDialog';
 import { EmptyState, ErrorState, InlineAlert, LoadingSkeleton, PermissionDenied } from '../../components/ui/EmptyState';
 import { getLLMProfile, getEmbeddingProfile } from '../../api/modelProfiles';
 import { isApiError } from '../../api/client';
@@ -25,6 +27,8 @@ function ProfileDetail({ id, type }: { id: string; type: string | null }) {
   const [profile, setProfile] = useState<Profile | null>(null);
   const [error, setError] = useState<number | null>(null);
   const [retry, setRetry] = useState(0);
+  const [editing, setEditing] = useState(false);
+  const [saved, setSaved] = useState(false);
   useEffect(() => {
     const controller = new AbortController();
     setProfile(null);
@@ -41,6 +45,7 @@ function ProfileDetail({ id, type }: { id: string; type: string | null }) {
   return (
     <div>
       <PageHeader title={profile?.name ?? '모델 프로필 상세'}
+        actions={profile && <Button variant="outline" onClick={() => { setSaved(false); setEditing(true); }}>편집</Button>}
         breadcrumbs={[{ label: '모델 설정', to: `/admin/model-profiles?type=${kind === 'embedding' ? 'embedding' : 'llm'}` },
           { label: '상세' }]} />
       <div className="p-6 space-y-4">
@@ -50,7 +55,8 @@ function ProfileDetail({ id, type }: { id: string; type: string | null }) {
             onRetry={() => { setError(null); setRetry(n => n + 1); }} /> :
           !profile ? <div role="status" aria-label="모델 프로필 조회 중"><LoadingSkeleton /></div> :
           <>
-            <InlineAlert type="info" message="조회 전용입니다. 실제 연결 테스트를 수행하지 않았으며 연결 성공 여부는 확인되지 않았습니다." />
+            <InlineAlert type="info" message="실제 연결 테스트를 수행하지 않았으며 연결 성공 여부는 확인되지 않았습니다. Tool 검색 활성화는 제공하지 않습니다." />
+            {saved && <div role="status"><InlineAlert type="info" message="프로필을 저장했습니다." /></div>}
             <dl className="bg-white rounded-xl border border-slate-200 p-4 space-y-3 text-sm break-all">
               <Row label="유형">{kind === 'embedding' ? 'Embedding' : 'LLM'}</Row>
               <Row label="ID">{profile.id}</Row>
@@ -71,6 +77,9 @@ function ProfileDetail({ id, type }: { id: string; type: string | null }) {
             </dl>
           </>}
       </div>
+      {editing && profile && <ModelProfileFormDialog kind={'dimension' in profile ? 'embedding' : 'llm'} profile={profile}
+        onClose={reload => { setEditing(false); if (reload) { setProfile(null); setRetry(n => n + 1); } }}
+        onSaved={next => { setProfile(next); setEditing(false); setSaved(true); }} />}
     </div>
   );
 }
