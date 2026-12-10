@@ -541,7 +541,8 @@ async def test_chat_result_rejects_http_200_content_without_pets_projection(
 
 
 @pytest.mark.parametrize("case", [
-    "ticket", "large_docs", "empty_docs", "invalid_large_docs",
+    "ticket", "large_docs", "large_docs_fake_url", "large_docs_model_error",
+    "empty_docs", "invalid_large_docs",
     "failed_step", "failed_upstream", "oversize",
 ])
 @pytest.mark.asyncio
@@ -585,7 +586,7 @@ async def test_chat_result_composes_generic_schema_declared_tool(
             for i in range(10)
         ]}
         question = "WSL2 공식 문서를 검색하고 출처를 알려줘"
-        answer_text = "WSL guide 0: https://learn.microsoft.com/docs/0"
+        answer_text = "WSL 개발 환경 설치 안내 문서를 참고할 수 있습니다."
         if case == "empty_docs":
             structured["results"] = []
         elif case == "invalid_large_docs":
@@ -724,6 +725,12 @@ async def test_chat_result_composes_generic_schema_declared_tool(
 
     async def fake_generate(self, target, *, messages, parameters=None):
         model_inputs.append(json.loads(messages[-1]["content"]))
+        if case == "large_docs_fake_url":
+            return {"answer": "공식 출처: https://invented.example/fake"}
+        if case == "large_docs_model_error":
+            from app.model_provider.errors import ModelProviderError
+
+            raise ModelProviderError(error_code="TIMEOUT", message="test failure")
         return {"answer": answer_text}
 
     monkeypatch.setattr(ModelProviderClient, "generate_json", fake_generate)
@@ -731,8 +738,17 @@ async def test_chat_result_composes_generic_schema_declared_tool(
         f"/api/v1/agent-requests/{request_id}/compose-answer"
     )
     assert answer.status_code == 200, answer.text
-    assert answer.json()["generated"] is True
-    assert answer.json()["answer_text"] == answer_text
+    response = answer.json()
+    fallback = case in {"large_docs_fake_url", "large_docs_model_error"}
+    assert response["generated"] is not fallback
+    if fallback:
+        assert response["fallback_reason"] == "MODEL_UNAVAILABLE_OR_INVALID"
+        assert "자연어 답변을 생성하지 못했습니다" in response["answer_text"]
+        assert "invented.example" not in response["answer_text"]
+    elif large_docs:
+        assert response["answer_text"].startswith(answer_text)
+    else:
+        assert response["answer_text"] == answer_text
     evidence = model_inputs[0]["evidence"]
     if large_docs:
         rows = evidence["results"]
@@ -740,6 +756,24 @@ async def test_chat_result_composes_generic_schema_declared_tool(
         assert rows[0]["title"] == "WSL guide 0"
         assert rows[0]["contentUrl"] == "https://learn.microsoft.com/docs/0"
         assert rows[0]["content"]
+        assert "https://learn.microsoft.com/docs/0" in response["answer_text"]
+        assert "문장별 인용 아님" in response["answer_text"]
+        assert "일부 조회 근거" in response["answer_text"]
+        source_urls = [
+            line.strip().removeprefix("- ")
+            for line in response["answer_text"].splitlines()
+            if "https://" in line
+        ]
+        assert 1 <= len(source_urls) <= 3
+        assert set(source_urls) <= {row["contentUrl"] for row in rows if "contentUrl" in row}
+        if not fallback:
+            cached = await authenticated_db_client.post(
+                f"/api/v1/agent-requests/{request_id}/compose-answer"
+            )
+            assert cached.status_code == 200
+            assert cached.json()["from_cache"] is True
+            assert cached.json()["answer_text"] == response["answer_text"]
+            assert len(model_inputs) == 1
         assert len(json.dumps(
             evidence, ensure_ascii=False, separators=(",", ":"),
         ).encode("utf-8")) <= 6144
