@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 import uuid
 from datetime import datetime
 from typing import Any
@@ -16,6 +18,7 @@ from app.agent.plan_validator import PlanValidatorService
 from app.agent.request_analyzer import RequestAnalyzerService
 from app.agent.tool_selector import ToolSelectorService
 from app.api.dependencies import CurrentPrincipalDep, DbSessionDep
+from app.audit.sanitize import _is_sensitive_key
 from app.core.config import get_settings
 from app.core.errors import AppError
 from app.model_provider.errors import ModelProviderError
@@ -211,12 +214,30 @@ async def _selection_result(
     )
 
 
+class AgentRunArgumentPreview(BaseModel):
+    name: str
+    display_value: str | None = None
+    display_kind: str
+
+
+class AgentRunStepPreview(BaseModel):
+    position: int
+    tool_name: str | None = None
+    arguments: list[AgentRunArgumentPreview] = Field(default_factory=list)
+    arguments_truncated: bool = False
+    risk_class: str | None = None
+    requires_confirmation: bool | None = None
+    requires_approval: bool | None = None
+
+
 class AgentRunParameterView(BaseModel):
     id: uuid.UUID
     tool_version_id: uuid.UUID
     is_complete: bool
     missing_fields: list[str]
     created_at: datetime
+    arguments: list[AgentRunArgumentPreview] = Field(default_factory=list)
+    arguments_truncated: bool = False
 
 
 class AgentRunPlanView(BaseModel):
@@ -226,6 +247,8 @@ class AgentRunPlanView(BaseModel):
     step_names: list[str]
     step_count: int
     created_at: datetime
+    preview_steps: list[AgentRunStepPreview] = Field(default_factory=list)
+    preview_truncated: bool = False
 
 
 class AgentRunValidationView(BaseModel):
@@ -341,6 +364,207 @@ def _question_fields(question_schema: Any) -> list[AgentRunQuestionFieldView]:
     return fields
 
 
+# Deliberately small display allowlist. Unknown properties and complex values
+# never expose literal contents, even if the Tool schema permits them.
+_PREVIEW_TEXT_FIELDS = frozenset({"query", "q", "search", "searchquery", "keyword", "city"})
+_PREVIEW_NUMBER_FIELDS = frozenset({"limit", "offset", "page", "pagesize", "count", "topk"})
+_PREVIEW_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,79}$")
+_PREVIEW_SECRET_TEXT = re.compile(
+    r"(?i)(?:password|passwd|secret|token|credential|authorization|api[\s_-]*key|"
+    r"private[\s_-]*key|bearer|cookie|비밀번호|암호|토큰|인증키|비밀|"
+    r"https?://|@|-----BEGIN|\bsk[-_]|[A-Za-z0-9_-]{32,})"
+)
+_PREVIEW_TEXT = re.compile(r"^[\w\s.,!?()+/#:-]{1,160}$", re.UNICODE)
+_PREVIEW_RISKS = frozenset({
+    "READ_ONLY", "IDEMPOTENT_WRITE", "NON_IDEMPOTENT_WRITE", "DESTRUCTIVE", "UNKNOWN",
+})
+
+
+def _preview_field_safe(schema: Any, name: str) -> bool:
+    if not isinstance(schema, dict) or _is_sensitive_key(name):
+        return False
+    # Only simple declared scalars. Do not interpret refs/combinators or metadata
+    # as instructions to disclose values.
+    if any(key in schema for key in (
+        "$ref", "allOf", "oneOf", "anyOf", "not", "if", "then", "else",
+    )):
+        return False
+    for key, value in schema.items():
+        normalized = re.sub(r"[^a-z]", "", str(key).lower())
+        if any(word in normalized for word in ("secret", "sensitive", "writeonly", "password")):
+            if value is not False:
+                return False
+    if schema.get("format") not in (None, ""):
+        return False
+    description = schema.get("description", "")
+    title = schema.get("title", "")
+    return not any(
+        isinstance(value, str) and _PREVIEW_SECRET_TEXT.search(value)
+        for value in (description, title)
+    )
+
+
+def _argument_previews(
+    bindings: Any, schema: Any, *, wrapped: bool, request_text: str,
+) -> tuple[list[AgentRunArgumentPreview], bool]:
+    if not isinstance(bindings, dict):
+        return [], False
+    properties = schema.get("properties") if isinstance(schema, dict) else None
+    properties = properties if isinstance(properties, dict) else {}
+    rows: list[AgentRunArgumentPreview] = []
+    for index, (name, entry) in enumerate(bindings.items()):
+        if index >= 20:
+            break
+        if (
+            not isinstance(name, str) or not _PREVIEW_NAME.fullmatch(name)
+            or name not in properties
+        ):
+            rows.append(AgentRunArgumentPreview(name=f"input_{index + 1}", display_kind="HIDDEN"))
+            continue
+        field_schema = properties.get(name)
+        binding = entry.get("binding") if wrapped and isinstance(entry, dict) else entry
+        if not isinstance(binding, dict):
+            rows.append(AgentRunArgumentPreview(name=name, display_kind="HIDDEN"))
+            continue
+        kind = binding.get("kind")
+        display_kind = "HIDDEN"
+        display_value = None
+        if kind == "SECRET_REF" or (
+            wrapped and isinstance(entry, dict) and entry.get("provenance") == "SECRET_REFERENCE"
+        ):
+            display_kind = "SECRET"
+        elif kind == "STEP_OUTPUT":
+            display_kind = "STEP_OUTPUT"
+        elif kind in ("PLAN_INPUT", "EXECUTION_CONTEXT", "LOOP_CONTEXT"):
+            display_kind = "RUNTIME"
+        elif kind == "LITERAL" and set(binding) == {"kind", "value"}:
+            value = binding["value"]
+            if _preview_field_safe(field_schema, name):
+                normalized = re.sub(r"[^a-z0-9]", "", name.lower())
+                field_type = field_schema.get("type")
+                if (
+                    normalized in _PREVIEW_TEXT_FIELDS and field_type == "string"
+                    and isinstance(value, str) and _PREVIEW_TEXT.fullmatch(value)
+                    and value.strip() and value in request_text
+                    and not _PREVIEW_SECRET_TEXT.search(value)
+                    and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+                ):
+                    display_value = value
+                elif (
+                    normalized in _PREVIEW_NUMBER_FIELDS
+                    and field_type in ("integer", "number")
+                    and type(value) in (int, float)
+                    and -1_000_000 <= value <= 1_000_000
+                    and math.isfinite(value)
+                    and (field_type != "integer" or type(value) is int)
+                ):
+                    display_value = str(value)
+            if display_value is not None:
+                display_kind = "VALUE"
+        rows.append(AgentRunArgumentPreview(
+            name=name, display_value=display_value, display_kind=display_kind,
+        ))
+    return rows, len(bindings) > 20
+
+
+def _preview_policy(
+    plan: Any, validation: Any, step: dict[str, Any], tool_id: uuid.UUID,
+    version_id: uuid.UUID, step_count: int,
+) -> dict[str, Any]:
+    if (
+        validation is None
+        or getattr(validation, "plan_generation_run_id", None) != plan.id
+        or getattr(validation, "plan_hash", None) != plan.plan_hash
+    ):
+        return {}
+    snapshot = validation.policy_snapshot
+    if not isinstance(snapshot, dict):
+        return {}
+    if step_count != 1:
+        if snapshot.get("schema_version") != "agent_request_sequential_policy.v1":
+            return {}
+        entries = snapshot.get("tool_steps")
+        step_id = step.get("id")
+        entry = (
+            entries.get(step_id)
+            if isinstance(entries, dict) and isinstance(step_id, str) else None
+        )
+        if not isinstance(entry, dict) or entry.get("tool_version_id") != str(version_id):
+            return {}
+        snapshot = entry.get("policy")
+        if not isinstance(snapshot, dict):
+            return {}
+    policy = snapshot.get("tool_policy")
+    if not isinstance(policy, dict) or policy.get("mcp_tool_id") != str(tool_id):
+        return {}
+    risk = policy.get("risk_class")
+    return {
+        "risk_class": risk if isinstance(risk, str) and risk in _PREVIEW_RISKS else None,
+        "requires_confirmation": (
+            policy["requires_confirmation"]
+            if isinstance(policy.get("requires_confirmation"), bool) else None
+        ),
+        "requires_approval": (
+            policy["requires_approval"]
+            if isinstance(policy.get("requires_approval"), bool) else None
+        ),
+    }
+
+
+async def _preview_plan_steps(
+    session: DbSessionDep, plan: Any, validation: Any, steps: list[Any], request_text: str,
+) -> list[AgentRunStepPreview]:
+    bounded = steps[:20]
+    version_ids: dict[int, uuid.UUID] = {}
+    for index, step in enumerate(bounded):
+        if not isinstance(step, dict) or step.get("type") != "TOOL":
+            continue
+        config = step.get("config")
+        if not isinstance(config, dict) or not isinstance(config.get("tool_version_id"), str):
+            continue
+        try:
+            version_ids[index] = uuid.UUID(config["tool_version_id"])
+        except ValueError:
+            continue
+    if not version_ids:
+        return []
+    refs = await PlanGenerationRepository(session).get_tool_refs_for_run(plan.id)
+    pinned = {ref.step_key: ref.mcp_tool_version_id for ref in refs}
+    version_ids = {
+        index: version_id for index, version_id in version_ids.items()
+        if isinstance(bounded[index].get("id"), str)
+        and pinned.get(bounded[index]["id"]) == version_id
+    }
+    if not version_ids:
+        return []
+    found = (await session.execute(
+        select(MCPToolVersion.id, MCPTool.id, MCPTool.display_name, MCPTool.remote_name,
+               MCPToolVersion.input_schema)
+        .join(MCPTool, MCPTool.id == MCPToolVersion.mcp_tool_id)
+        .where(MCPToolVersion.id.in_(set(version_ids.values())))
+    )).all()
+    by_id = {row[0]: row for row in found}
+    result: list[AgentRunStepPreview] = []
+    for index, version_id in version_ids.items():
+        row = by_id.get(version_id)
+        step = bounded[index]
+        config = step["config"]
+        arguments, truncated = _argument_previews(
+            config.get("bindings"), row[4] if row is not None else None,
+            wrapped=False, request_text=request_text,
+        )
+        name = (row[2] or row[3]) if row is not None else None
+        policy = (
+            _preview_policy(plan, validation, step, row[1], version_id, len(steps))
+            if row is not None else {}
+        )
+        result.append(AgentRunStepPreview(
+            position=index + 1, tool_name=name[:200] if isinstance(name, str) else None,
+            arguments=arguments, arguments_truncated=truncated, **policy,
+        ))
+    return result
+
+
 async def _progress_result(
     session: DbSessionDep, request: AgentRequest
 ) -> AgentRunProgressResult:
@@ -374,6 +598,10 @@ async def _progress_result(
             step_names=names,
             step_count=len(step_items),
             created_at=plan.created_at,
+            preview_steps=await _preview_plan_steps(
+                session, plan, validation, step_items, request.raw_request_text,
+            ),
+            preview_truncated=len(step_items) > 20,
         )
     validation_view = (
         AgentRunValidationView(
@@ -387,6 +615,10 @@ async def _progress_result(
         if validation is not None
         else None
     )
+    arguments, arguments_truncated = _argument_previews(
+        parameter.bindings_snapshot, getattr(parameter, "input_schema_snapshot", None),
+        wrapped=True, request_text=request.raw_request_text,
+    ) if parameter is not None else ([], False)
     return AgentRunProgressResult(
         request=_view(request),
         parameter_build=AgentRunParameterView(
@@ -395,6 +627,8 @@ async def _progress_result(
             is_complete=parameter.is_complete,
             missing_fields=list(parameter.missing_fields or []),
             created_at=parameter.created_at,
+            arguments=arguments,
+            arguments_truncated=arguments_truncated,
         ) if parameter is not None else None,
         plan=plan_view,
         validation=validation_view,

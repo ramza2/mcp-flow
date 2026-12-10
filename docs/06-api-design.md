@@ -1940,3 +1940,6 @@ Router는 Application use-case를 호출하고 Domain state를 직접 조작하�
 - error code semantic 변경
 
 새 status/risk/Step Type은 API 문서에서 먼저 만들지 않고 `04`/`05` 변경 후 반영한다.
+
+
+MCP-UX-07B: Agent Run의 owner-only progress 응답에 표시 전용 `parameter_build.arguments` 및 `plan.preview_steps`를 추가한다. 실제 저장된 바인딩 및 PlanGenerationToolRef에 고정된 ToolVersion 기준이며 제한된 선언형 일반 검색/수치 입력만 표시한다. 자유 텍스트는 현재 사용자 원문에 그대로 포함된 값만 표시하고 그 외는 비공개 처리한다. SecretRef ID, 런타임 경로, 비밀/미확인/복합 값, 전체 schema·policy·binding snapshot은 반환하지 않는다. 값은 보수적 키/형식 검사 및 개수 제한을 적용하며 모든 자유 텍스트의 개인정보/비밀을 완전히 탐지한다는 보장은 없다. 정책 표시는 동일 PlanValidationRun의 계획 ID/hash 및 Tool 식별자 일치 시에만 제공한다. 계획은 실행 완료/허가가 아니며 기존 자동 실행·확인·승인·권한 조건은 변경하지 않는다. 일반 채팅에서 확인 버튼 앞에 표시하고 기존 고급 상세는 유지한다. 최대 20 Tool 단계 및 단계별 20 입력을 표시한다.
