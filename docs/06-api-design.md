@@ -735,6 +735,8 @@ DRAFT PUBLISHED DEPRECATED
 
 ### Agent Version 생성
 
+MCP-UX-07A: 선택 입력 `expected_latest_version_no` (0 이상의 정수, 버전 없음은 0)를 제공하면 Agent row lock 내부에서 실제 최신 version_no와 비교한다. 불일치 시 `409 RESOURCE_VERSION_CONFLICT`로 신규 행을 생성하지 않는다. 기존 호출에서 생략하면 기존 명시적 버전 생성 동작을 유지한다. 편집 UI는 조회한 최신 버전 번호를 보내고, 충돌/응답 불명 시 자동으로 최신 번호를 재조회하여 재시도하지 않는다. 동일 내용도 사용자가 최신 번호로 명시적으로 새 버전을 생성할 수 있다. 기존 Version 삭제/병합, 상태·DB 스키마 변경 없음.
+
 ```json
 {
   "system_instruction": "허용된 Tool만 사용하여 안전하게 업무를 계획한다.",

@@ -385,6 +385,7 @@ export interface AgentVersionCreateRequest {
   response_settings?: Record<string, JsonValue>;
   change_summary?: string | null;
   source_version_id?: string | null;
+  expected_latest_version_no?: number;
 }
 
 export interface AgentVersionValidationDto {

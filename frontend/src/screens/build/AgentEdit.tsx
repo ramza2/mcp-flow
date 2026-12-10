@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { Plus, Search, Trash2, X } from 'lucide-react';
 import PageHeader from '../../components/ui/PageHeader';
@@ -94,12 +94,16 @@ export default function AgentEdit() {
   const [toolSearch, setToolSearch] = useState('');
   const [serverFilter, setServerFilter] = useState('ALL');
   const [savedSnapshot, setSavedSnapshot] = useState<FormSnapshot | null>(null);
+  const latestVersionNo = useRef(0);
+  const pendingGrantVersion = useRef<string | null>(null);
+  const actionInFlight = useRef(false);
 
   const [saving, setSaving] = useState(false);
   const [validating, setValidating] = useState(false);
   const [publishing, setPublishing] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  const busy = saving || validating || publishing || deleting;
   const [formError, setFormError] = useState<string | null>(null);
   const [validationMessages, setValidationMessages] = useState<string[]>([]);
   const [validationOk, setValidationOk] = useState<string | null>(null);
@@ -110,6 +114,10 @@ export default function AgentEdit() {
     let cancelled = false;
     setLoading(true);
     setLoadError(null);
+    setVersion(null);
+    setSavedSnapshot(null);
+    latestVersionNo.current = 0;
+    pendingGrantVersion.current = null;
 
     (async () => {
       try {
@@ -147,6 +155,7 @@ export default function AgentEdit() {
         ]);
         if (cancelled) return;
 
+        latestVersionNo.current = Math.max(0, ...versionPage.items.map(v => v.version_no));
         setAgent(agentRow);
         setName(agentRow.name);
         setDescription(agentRow.description ?? '');
@@ -317,6 +326,12 @@ export default function AgentEdit() {
       throw new Error(clientErrors[0]);
     }
 
+    // An unchanged persisted draft is already saved; do not write its metadata or grants.
+    if (agent && version && version.status === 'DRAFT' && !isDirty
+      && pendingGrantVersion.current !== version.id) {
+      return { agent, version };
+    }
+
     // Reuse in-memory Agent after a partial first-save failure — never create twice.
     let targetAgent = agent;
     if (!targetAgent) {
@@ -349,37 +364,58 @@ export default function AgentEdit() {
         confirmation_threshold: confirmationThreshold,
         max_candidates: maxCandidates,
       },
-      planning_settings: {},
-      response_settings: {},
       change_summary: changeSummary.trim() || null,
     };
 
     let savedVersion: AgentVersionDto;
-    if (version && version.status === 'DRAFT' && !isNewVersionRoute) {
-      const contentChanged =
-        version.system_instruction !== versionBody.system_instruction
-        || version.llm_profile_id !== versionBody.llm_profile_id
-        || JSON.stringify(version.selection_settings) !== JSON.stringify(versionBody.selection_settings)
-        || (version.change_summary ?? null) !== versionBody.change_summary;
-      savedVersion = contentChanged
-        ? await createAgentVersion(targetAgent.id, { ...versionBody, source_version_id: version.id })
-        : version;
-    } else {
+    // Reuse a known created version even if a subsequent grants write failed on /new.
+    const draft = version?.status === 'DRAFT' && version.agent_id === targetAgent.id
+      ? version : null;
+    const contentChanged = !draft
+      || draft.system_instruction !== versionBody.system_instruction
+      || draft.llm_profile_id !== versionBody.llm_profile_id
+      || draft.selection_settings.auto_select_threshold !== autoSelectThreshold
+      || draft.selection_settings.confirmation_threshold !== confirmationThreshold
+      || draft.selection_settings.max_candidates !== maxCandidates
+      || (draft.change_summary ?? null) !== versionBody.change_summary;
+
+    const toolsChanged = !savedSnapshot
+      || savedSnapshot.selectedTools !== currentSnapshot.selectedTools;
+    // New routes explicitly create a version; existing draft edits clone only
+    // when authoring content changes. Never overwrite a published version.
+    if (contentChanged) {
+      const sourceId = draft?.id ?? targetAgent.current_version_id ?? undefined;
       savedVersion = await createAgentVersion(targetAgent.id, {
         ...versionBody,
-        source_version_id: targetAgent.current_version_id ?? undefined,
+        source_version_id: sourceId,
+        expected_latest_version_no: latestVersionNo.current,
+        // Preserve non-edited settings when cloning; initialize only fresh versions.
+        ...(sourceId ? {} : { planning_settings: {}, response_settings: {} }),
       });
+      latestVersionNo.current = savedVersion.version_no;
+      // Persist this identity before the separate grant write, so retries
+      // can finish the same draft rather than allocating another version.
+      setVersion(savedVersion);
+      if (!draft || toolsChanged || pendingGrantVersion.current === draft.id) {
+        pendingGrantVersion.current = savedVersion.id;
+      }
+    } else {
+      savedVersion = draft!;
     }
 
-    await putAgentToolGrants(targetAgent.id, savedVersion.id, {
-      items: selectedTools.map(mcp_tool_id => ({
-        mcp_tool_id,
-        effect: 'ALLOW' as const,
-        // null = no constraints. {} is non-null and fails closed in ParameterBuilder.
-        parameter_constraints: null,
-        requires_confirmation: false,
-      })),
-    });
+    if (toolsChanged || pendingGrantVersion.current === savedVersion.id) {
+      pendingGrantVersion.current = savedVersion.id;
+      await putAgentToolGrants(targetAgent.id, savedVersion.id, {
+        items: selectedTools.map(mcp_tool_id => ({
+          mcp_tool_id,
+          effect: 'ALLOW' as const,
+          // null = no constraints. {} is non-null and fails closed in ParameterBuilder.
+          parameter_constraints: null,
+          requires_confirmation: false,
+        })),
+      });
+      pendingGrantVersion.current = null;
+    }
 
     setVersion(savedVersion);
     setSavedSnapshot(currentSnapshot);
@@ -388,9 +424,12 @@ export default function AgentEdit() {
   };
 
   const handleCancel = async () => {
+    if (actionInFlight.current) return;
     // Partial first-save may have created a DRAFT Agent while still on /agents/new.
     // Soft-delete it so cancel does not leave a hidden orphan.
     if (isLocalNew && canDeleteDraftAgent(agent) && agent) {
+      actionInFlight.current = true;
+      setDeleting(true);
       try {
         await deleteAgent(agent.id);
       } catch (err) {
@@ -400,6 +439,9 @@ export default function AgentEdit() {
             ?? (err instanceof Error ? err.message : '임시 Agent 삭제에 실패했습니다. 다시 시도하세요.'),
         );
         return;
+      } finally {
+        actionInFlight.current = false;
+        setDeleting(false);
       }
       navigate('/agents');
       return;
@@ -412,6 +454,8 @@ export default function AgentEdit() {
   };
 
   const handleSave = async () => {
+    if (actionInFlight.current) return;
+    actionInFlight.current = true;
     setSaving(true);
     setFormError(null);
     setValidationOk(null);
@@ -420,19 +464,24 @@ export default function AgentEdit() {
       navigate(`/agents/${saved.agent.id}/versions/${saved.version.id}/edit`, { replace: true });
     } catch (err) {
       const apiErr = isApiError(err) ? err : null;
-      setFormError(apiErr?.message ?? (err instanceof Error ? err.message : 'Draft 저장에 실패했습니다.'));
+      setFormError(apiErr?.code === 'RESOURCE_VERSION_CONFLICT'
+        ? '다른 요청에서 변경되었습니다. 최신 에이전트와 버전 목록을 확인한 뒤 다시 시도해 주세요.'
+        : apiErr?.message ?? (err instanceof Error ? err.message : 'Draft 저장에 실패했습니다.'));
     } finally {
+      actionInFlight.current = false;
       setSaving(false);
     }
   };
 
   const handleValidate = async () => {
+    if (actionInFlight.current) return;
+    actionInFlight.current = true;
     setValidating(true);
     setFormError(null);
     setValidationMessages([]);
     setValidationOk(null);
     try {
-      if (isLocalNew || !agent || !version || isDirty) {
+      if (isLocalNew || !agent || !version || isDirty || pendingGrantVersion.current === version.id) {
         setValidationMessages([
           '저장되지 않은 변경사항이 있습니다. 먼저 초안 저장을 실행한 뒤 검증해 주세요.',
         ]);
@@ -455,11 +504,14 @@ export default function AgentEdit() {
       const apiErr = isApiError(err) ? err : null;
       setFormError(apiErr?.message ?? (err instanceof Error ? err.message : '검증에 실패했습니다.'));
     } finally {
+      actionInFlight.current = false;
       setValidating(false);
     }
   };
 
   const handlePublish = async () => {
+    if (actionInFlight.current) return;
+    actionInFlight.current = true;
     setPublishing(true);
     setFormError(null);
     setValidationMessages([]);
@@ -485,14 +537,18 @@ export default function AgentEdit() {
       navigate(`/agents/${saved.agent.id}`);
     } catch (err) {
       const apiErr = isApiError(err) ? err : null;
-      setFormError(apiErr?.message ?? (err instanceof Error ? err.message : '게시·활성화에 실패했습니다.'));
+      setFormError(apiErr?.code === 'RESOURCE_VERSION_CONFLICT'
+        ? '다른 요청에서 변경되었습니다. 최신 에이전트와 버전 목록을 확인한 뒤 다시 시도해 주세요.'
+        : apiErr?.message ?? (err instanceof Error ? err.message : '게시·활성화에 실패했습니다.'));
     } finally {
+      actionInFlight.current = false;
       setPublishing(false);
     }
   };
 
   const handleDelete = async () => {
-    if (!agent || !canDeleteSavedDraft) return;
+    if (!agent || !canDeleteSavedDraft || actionInFlight.current) return;
+    actionInFlight.current = true;
     setDeleting(true);
     setFormError(null);
     try {
@@ -504,6 +560,7 @@ export default function AgentEdit() {
       setFormError(apiErr?.message ?? 'Agent 삭제에 실패했습니다.');
       setDeleteOpen(false);
     } finally {
+      actionInFlight.current = false;
       setDeleting(false);
     }
   };
@@ -580,13 +637,13 @@ export default function AgentEdit() {
         }
         actions={
           <>
-            <Button variant="outline" onClick={handleCancel}>{readOnly ? '닫기' : '취소'}</Button>
+            <Button variant="outline" disabled={busy} onClick={handleCancel}>{readOnly ? '닫기' : '취소'}</Button>
             {canDeleteSavedDraft && (
-              <Button variant="outline" icon={<Trash2 size={13} />} onClick={() => setDeleteOpen(true)}>
+              <Button variant="outline" disabled={busy} icon={<Trash2 size={13} />} onClick={() => setDeleteOpen(true)}>
                 삭제
               </Button>
             )}
-            {!readOnly && <Button loading={saving} onClick={handleSave}>초안 저장</Button>}
+            {!readOnly && <Button loading={saving} disabled={busy} onClick={handleSave}>초안 저장</Button>}
           </>
         }
       />
@@ -757,16 +814,16 @@ export default function AgentEdit() {
             )}
             {!readOnly && (
               <div className="flex gap-2 flex-wrap">
-                <Button variant="outline" loading={saving} onClick={handleSave}>초안 저장</Button>
+                <Button variant="outline" loading={saving} disabled={busy} onClick={handleSave}>초안 저장</Button>
                 <Button
                   variant="outline"
                   loading={validating}
-                  disabled={clientErrors.length > 0}
+                  disabled={busy || clientErrors.length > 0}
                   onClick={handleValidate}
                 >
                   검증
                 </Button>
-                <Button loading={publishing} disabled={clientErrors.length > 0} onClick={handlePublish}>
+                <Button loading={publishing} disabled={busy || clientErrors.length > 0} onClick={handlePublish}>
                   게시·활성화
                 </Button>
               </div>

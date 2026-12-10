@@ -9,6 +9,7 @@ import uuid
 import pytest
 from alembic import command
 from alembic.config import Config
+from app.core.errors import AppError
 from app.domain.enums import AgentStatus, AgentVisibility, UserStatus
 from app.repositories.agent import AgentRepository
 from app.repositories.agent_tool_grant import AgentToolGrantRepository
@@ -655,3 +656,33 @@ async def _clone_from_source_service(
             AgentVersionCreate(source_version_id=source_id, change_summary="clone-b"),
         )
         return version.id
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_concurrent_guarded_version_create_has_one_winner(
+    integration_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with integration_session_factory() as session:
+        owner_id = await _seed_owner(session)
+        agent = await AgentService(session).create(
+            AgentCreate(name="Guarded version race"), owner_id=owner_id,
+        )
+        agent_id = agent.id
+    payload = _version_create(expected_latest_version_no=0)
+
+    async def create() -> int | str:
+        async with integration_session_factory() as session:
+            try:
+                version = await AgentVersionService(session).create_version(agent_id, payload)
+                return version.version_no
+            except AppError as exc:
+                return exc.code
+
+    results = await asyncio.gather(create(), create())
+    assert results.count(1) == 1
+    assert results.count("RESOURCE_VERSION_CONFLICT") == 1
+    async with integration_session_factory() as session:
+        versions, total = await AgentVersionRepository(session).list_for_agent(agent_id)
+        assert total == 1
+        assert versions[0].version_no == 1

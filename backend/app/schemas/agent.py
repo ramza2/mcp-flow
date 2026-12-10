@@ -94,6 +94,7 @@ class AgentVersionCreate(BaseModel):
     response_settings: dict[str, Any] | None = None
     change_summary: str | None = None
     source_version_id: uuid.UUID | None = None
+    expected_latest_version_no: int | None = Field(default=None, ge=0, strict=True)
 
     @field_validator("planning_settings", "response_settings")
     @classmethod

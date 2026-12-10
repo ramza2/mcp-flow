@@ -179,6 +179,16 @@ class AgentVersionService:
             copy_grants_from = None
 
         version_no = await self._versions.next_version_no(agent_id)
+        # The Agent row lock serializes this check with other create/publish calls.
+        if (
+            data.expected_latest_version_no is not None
+            and data.expected_latest_version_no != version_no - 1
+        ):
+            raise AppError(
+                code="RESOURCE_VERSION_CONFLICT",
+                message="AgentVersion list has changed; reload before creating a new version.",
+                status_code=status.HTTP_409_CONFLICT,
+            )
         content_hash = agent_version_content_hash(
             system_instruction=system_instruction,
             llm_profile_id=llm_profile_id,
