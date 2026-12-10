@@ -22,6 +22,7 @@ from app.agent.entity_alignment import (
     EntityAlignmentResponse,
     alignment_candidates_available,
     alignment_evidence,
+    alignment_target_inputs,
     apply_entity_alignments,
     build_alignment_messages,
     unused_user_explicit_entities,
@@ -36,7 +37,7 @@ from app.agent.selection_confidence import (
     sort_reranked_candidates,
 )
 from app.core.errors import AppError
-from app.domain.enums import AgentRequestStatus, ClarificationRequestType
+from app.domain.enums import AgentRequestStatus, ClarificationRequestType, RiskClass
 from app.model_provider.client import LLMConnectionTarget, ModelProviderClient
 from app.model_provider.errors import ModelProviderError
 from app.models.conversation import AgentRequest
@@ -710,14 +711,26 @@ class ToolSelectorService:
 
         required = list(top1.descriptor.required_inputs)
         optional = list(top1.descriptor.optional_inputs)
+        # Do not widen optional argument inference for write/unknown Tools.
+        allow_optional = top1.descriptor.risk_class == RiskClass.READ_ONLY.value
         if not alignment_candidates_available(
-            structured, required_inputs=required, optional_inputs=optional
+            structured,
+            required_inputs=required,
+            optional_inputs=optional,
+            allow_optional=allow_optional,
         ):
             return structured, []
 
         missing = missing_required_inputs(
             required_inputs=required, structured=structured
         )
+        targets = alignment_target_inputs(
+            structured,
+            required_inputs=required,
+            optional_inputs=optional,
+            allow_optional=allow_optional,
+        )
+        missing_optional = [] if missing else targets
         unused = unused_user_explicit_entities(
             structured, required_inputs=required, optional_inputs=optional
         )
@@ -726,6 +739,7 @@ class ToolSelectorService:
             required_inputs=required,
             optional_inputs=optional,
             missing_required=missing,
+            missing_optional=missing_optional,
             unused_entities=unused,
         )
         logger.info(
@@ -733,7 +747,7 @@ class ToolSelectorService:
             "tool_version_id=%s missing_count=%s unused_count=%s",
             agent_request_id,
             top1.descriptor.tool_version_id,
-            len(missing),
+            len(targets),
             len(unused),
         )
         # Max one recovery call — ModelProviderError propagates to caller.
@@ -758,6 +772,7 @@ class ToolSelectorService:
             response.mappings,
             required_inputs=required,
             optional_inputs=optional,
+            allow_optional=allow_optional,
         )
         if aligned is None:
             return structured, []

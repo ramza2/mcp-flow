@@ -351,6 +351,8 @@ C = 0.25 * retrieval
 
 수치는 `09-test-strategy.md`의 Evaluation Dataset으로 calibration한다.
 
+Entity Alignment는 허가된 rerank top-1 후보에 대해서만 최대 1회 수행한다. 누락된 필수 입력을 우선한다. 필수 입력이 모두 존재하는 READ_ONLY 후보에 한해 아직 바인딩되지 않은 선택적 입력도 기존 `USER_EXPLICIT` entity의 이름을 1:1로 재매핑할 수 있다. 값과 provenance는 보존하며, 입력명 충돌·미등록 대상·빈 선택적 값·credential 계열 선택적 입력은 허용하지 않는다. write/UNKNOWN Tool의 선택적 매핑은 확장하지 않는다. 선택적 입력을 필수 입력으로 변경하지 않으며 기존 coverage·confidence·confirmation 기준을 유지한다. 유효하지 않거나 빈 매핑 응답은 기존 entity를 유지한다. 선택적 입력이 업무상 필수인지 판정하는 별도 정책은 이 범위에 포함하지 않는다.
+
 ---
 
 ## 8. Parameter Provenance와 Binding
