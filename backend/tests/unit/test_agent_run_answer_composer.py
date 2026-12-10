@@ -9,6 +9,7 @@ from app.services.agent_run_answer_composer import (
     _build_messages,
     _fallback_text,
     _validated_answer,
+    _with_references,
 )
 from app.services.agent_run_chat_result import (
     CHAT_EVIDENCE_MAX_BYTES,
@@ -153,3 +154,106 @@ def test_legacy_display_row_fallback_respects_utf8_evidence_budget() -> None:
     assert len(json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode(
         "utf-8"
     )) <= CHAT_EVIDENCE_MAX_BYTES
+
+
+def test_references_use_only_bounded_source_fields_and_deduplicate() -> None:
+    from dataclasses import replace
+
+    result = replace(
+        _result(evidence={"results": [
+            {"title": "WSL 설치", "contentUrl": "https://learn.microsoft.com/a"},
+            {"title": "중복", "url": "https://learn.microsoft.com/a"},
+            {"title": "문서 B", "href": "https://learn.microsoft.com/b"},
+            {"title": "무시", "url": "https://example.org/?token=secret"},
+            {"description": "https://example.org/not-a-source"},
+            {"title": "문서 C", "url": "https://learn.microsoft.com/c"},
+            {"title": "문서 D", "url": "https://learn.microsoft.com/d"},
+        ]}),
+        truncated=True,
+    )
+    answer = _with_references("설치 문서를 참고하세요.", result)
+    assert answer is not None
+    assert answer.count("https://learn.microsoft.com/a") == 1
+    assert "WSL 설치" in answer
+    assert "https://learn.microsoft.com/b" in answer
+    assert "https://learn.microsoft.com/c" in answer
+    assert "https://learn.microsoft.com/d" not in answer
+    assert "example.org" not in answer
+    assert "문장별 인용 아님" in answer
+    assert "일부 조회 근거" in answer
+
+
+def test_model_links_and_extra_fields_are_rejected() -> None:
+    for answer in (
+        "https://example.org/fake",
+        "www.example.org",
+        "mailto:someone@example.org",
+        "https:example.org",
+        "//example.org/path",
+        "example.org",
+        "[공식 문서](/fake)",
+        "[문서][ref]",
+        "[ref]: /fake",
+        "ｈｔｔｐｓ：／／example.org",
+        "<a href='/fake'>문서</a>",
+        "숨김\u200b링크",
+    ):
+        assert _validated_answer({"answer": answer}) is None
+    assert _validated_answer({"answer": "조회 결과", "sources": []}) is None
+    assert _validated_answer({"answer": "WSL 설치 방법입니다."}) is not None
+
+
+def test_reference_fallback_retains_safe_links_and_bounds_final_answer() -> None:
+    from dataclasses import replace
+
+    result = replace(
+        _result(evidence={"title": "설치 안내", "url": "https://learn.microsoft.com/a"}),
+        display_items=[],
+    )
+    fallback = _fallback_text(result)
+    assert "자연어 답변을 생성하지 못했습니다" in fallback
+    assert "설치 안내" in fallback
+    assert "https://learn.microsoft.com/a" in fallback
+    assert _with_references("가" * 1_500, result) is None
+    oversized = replace(result, safe_evidence={
+        "url": "https://learn.microsoft.com/a",
+        "content": "한" * 10_000,
+    })
+    assert "https://" not in _fallback_text(oversized)
+
+
+def test_reference_section_never_slices_a_url() -> None:
+    from dataclasses import replace
+
+    urls = ["https://example.org/" + ch * 370 for ch in "abc"]
+    result = replace(_result(evidence=[{"url": url} for url in urls]), truncated=True)
+    answer = _with_references("조회 결과입니다.", result)
+    assert answer is not None and len(answer) <= 1_500
+    found = [line.removeprefix("- ") for line in answer.splitlines() if "https://" in line]
+    assert 0 < len(found) < len(urls)
+    assert found == urls[:len(found)]
+
+
+def test_cache_does_not_reuse_pre_reference_policy_answers() -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.services.agent_run_answer_composer import AgentRunAnswerComposer
+
+    old = SimpleNamespace(
+        content={"kind": "AGENT_RUN_GROUNDED_ANSWER_V1"},
+        content_text="historical answer",
+    )
+    current = SimpleNamespace(
+        content={"kind": "AGENT_RUN_GROUNDED_ANSWER_V2"},
+        content_text="current answer",
+    )
+    query = MagicMock()
+    query.scalars.return_value.all.return_value = [old]
+    session = SimpleNamespace(execute=AsyncMock(return_value=query))
+    composer = AgentRunAnswerComposer(session)
+    execution_id = uuid.uuid4()
+    assert asyncio.run(composer._cached(execution_id)) is None
+    query.scalars.return_value.all.return_value = [old, current]
+    assert asyncio.run(composer._cached(execution_id)) is current
