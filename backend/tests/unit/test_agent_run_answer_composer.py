@@ -11,6 +11,7 @@ from app.services.agent_run_answer_composer import (
     _validated_answer,
 )
 from app.services.agent_run_chat_result import (
+    CHAT_EVIDENCE_MAX_BYTES,
     AgentRunChatResult,
     ChatDisplayItem,
     _schema_declared_evidence,
@@ -137,3 +138,18 @@ def test_answer_is_never_composed_for_unavailable_execution(monkeypatch) -> None
     assert response.generated is False
     assert response.fallback_reason == "SCHEMA_INVALID"
     assert fake_get.await_count == 1
+
+
+def test_legacy_display_row_fallback_respects_utf8_evidence_budget() -> None:
+    from dataclasses import replace
+
+    result = replace(
+        _result(),
+        display_items=[ChatDisplayItem(name="한" * 200, status="글" * 64)] * 20,
+    )
+    payload = json.loads(_build_messages(question="조회", result=result)[1]["content"])
+    rows = payload["evidence"]
+    assert 0 < len(rows) < 20
+    assert len(json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf-8"
+    )) <= CHAT_EVIDENCE_MAX_BYTES

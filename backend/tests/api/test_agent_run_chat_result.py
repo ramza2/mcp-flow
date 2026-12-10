@@ -540,13 +540,77 @@ async def test_chat_result_rejects_http_200_content_without_pets_projection(
     assert "no pets here" not in response.text
 
 
+@pytest.mark.parametrize("case", [
+    "ticket", "large_docs", "empty_docs", "invalid_large_docs",
+    "failed_step", "failed_upstream", "oversize",
+])
 @pytest.mark.asyncio
 async def test_chat_result_composes_generic_schema_declared_tool(
     authenticated_db_client: AsyncClient,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
+    case: str,
 ) -> None:
     """Non-pet structured results reach the LLM only through declared fields."""
+    large_docs = case != "ticket"
+    expected_unavailable = {
+        "empty_docs": "NO_SAFE_PROJECTION",
+        "invalid_large_docs": "SCHEMA_INVALID",
+        "failed_step": "NO_TOOL_STEP",
+        "failed_upstream": "UPSTREAM_FAILED",
+        "oversize": "TOO_LARGE",
+    }.get(case)
+    if large_docs:
+        output_schema = {
+            "type": "object", "required": ["results"], "properties": {
+                "results": {"type": "array", "items": {
+                    "type": "object", "required": ["title", "content", "contentUrl"],
+                    "properties": {
+                        "title": {"type": "string"},
+                        "content": {"type": "string"},
+                        "contentUrl": {"type": "string"},
+                        "password": {"type": "string"},
+                    },
+                }},
+            },
+        }
+        structured = {"results": [
+            {
+                "title": f"WSL guide {i}",
+                "content": "한글 WSL 개발 환경 문서 " * 150,
+                "contentUrl": f"https://learn.microsoft.com/docs/{i}",
+                "password": "DONT_SEND_SECRET",
+                "undeclared": "DONT_SEND_UNDECLARED",
+            }
+            for i in range(10)
+        ]}
+        question = "WSL2 공식 문서를 검색하고 출처를 알려줘"
+        answer_text = "WSL guide 0: https://learn.microsoft.com/docs/0"
+        if case == "empty_docs":
+            structured["results"] = []
+        elif case == "invalid_large_docs":
+            # Invalid field outside the eventual evidence budget must still
+            # cause full schema re-validation to fail.
+            structured["results"][-1].pop("title")
+        elif case == "failed_upstream":
+            structured = {"ok": True, "http_status": 404, "body": structured}
+        elif case == "oversize":
+            structured["results"][0]["content"] = "X" * 256_001
+    else:
+        output_schema = {
+            "type": "object", "required": ["ticket_id", "priority"], "properties": {
+                "ticket_id": {"type": "string"},
+                "priority": {"type": "integer"},
+                "password": {"type": "string"},
+            },
+        }
+        structured = {
+            "ticket_id": "INC-42", "priority": 2,
+            "password": "DONT_SEND_SECRET",
+            "undeclared": "DONT_SEND_UNDECLARED",
+        }
+        question = "장애 티켓 INC-42의 우선순위를 알려줘"
+        answer_text = "장애 티켓 INC-42의 우선순위는 2입니다."
     session_info = await authenticated_db_client.get("/api/v1/auth/session")
     assert session_info.status_code == 200
     owner_id = uuid.UUID(session_info.json()["user"]["id"])
@@ -555,7 +619,7 @@ async def test_chat_result_composes_generic_schema_declared_tool(
         "/api/v1/agent-requests",
         json={
             "agent_id": str(agent_id),
-            "request_text": "장애 티켓 INC-42의 우선순위를 알려줘",
+            "request_text": question,
         },
     )
     assert created.status_code == 201, created.text
@@ -582,15 +646,7 @@ async def test_chat_result_composes_generic_schema_declared_tool(
             content_hash=uuid.uuid4().hex + uuid.uuid4().hex,
             validation_status="VALID",
             input_schema={"type": "object", "properties": {}},
-            output_schema={
-                "type": "object",
-                "required": ["ticket_id", "priority"],
-                "properties": {
-                    "ticket_id": {"type": "string"},
-                    "priority": {"type": "integer"},
-                    "password": {"type": "string"},
-                },
-            },
+            output_schema=output_schema,
         )
         tool.current_version_id = version.id
         now = datetime.now(UTC)
@@ -600,7 +656,7 @@ async def test_chat_result_composes_generic_schema_declared_tool(
             trigger_type="USER",
             requester_id=owner_id,
             agent_request_id=request_id,
-            status="SUCCEEDED",
+            status="PARTIALLY_SUCCEEDED" if case == "failed_step" else "SUCCEEDED",
             plan_schema_version="1.0",
             plan_snapshot={"steps": []},
             plan_hash="c" * 64,
@@ -620,16 +676,11 @@ async def test_chat_result_composes_generic_schema_declared_tool(
                 step_type="TOOL",
                 mcp_tool_version_id=version.id,
                 sequence_hint=1,
-                status="SUCCEEDED",
+                status="FAILED" if case == "failed_step" else "SUCCEEDED",
                 step_snapshot={},
                 result_inline={
                     "content": [{"type": "text", "text": "HTTP 200"}],
-                    "structured_content": {
-                        "ticket_id": "INC-42",
-                        "priority": 2,
-                        "password": "DONT_SEND_SECRET",
-                        "undeclared": "DONT_SEND_UNDECLARED",
-                    },
+                    "structured_content": structured,
                     "metadata": {},
                     "duration_ms": 10,
                 },
@@ -644,17 +695,36 @@ async def test_chat_result_composes_generic_schema_declared_tool(
         f"/api/v1/agent-requests/{request_id}/chat-result"
     )
     assert result.status_code == 200, result.text
+    if expected_unavailable is not None:
+        assert result.json()["available"] is False
+        assert result.json()["unavailable_reason"] == expected_unavailable
+        assert result.json()["display_items"] == []
+        assert "DONT_SEND_SECRET" not in result.text
+
+        async def unexpected_generate(self, target, *, messages, parameters=None):
+            pytest.fail("unavailable result must not invoke answer model")
+
+        monkeypatch.setattr(ModelProviderClient, "generate_json", unexpected_generate)
+        answer = await authenticated_db_client.post(
+            f"/api/v1/agent-requests/{request_id}/compose-answer"
+        )
+        assert answer.status_code == 200, answer.text
+        assert answer.json()["generated"] is False
+        assert answer.json()["fallback_reason"] == expected_unavailable
+        return
     assert result.json()["available"] is True
     assert result.json()["display_items"] == []
     assert "INC-42" not in result.text
+    assert "WSL guide" not in result.text
     assert "DONT_SEND_SECRET" not in result.text
     assert "HTTP 200" not in result.text
+    assert result.json()["truncated"] is large_docs
 
     model_inputs: list[dict] = []
 
     async def fake_generate(self, target, *, messages, parameters=None):
         model_inputs.append(json.loads(messages[-1]["content"]))
-        return {"answer": "장애 티켓 INC-42의 우선순위는 2입니다."}
+        return {"answer": answer_text}
 
     monkeypatch.setattr(ModelProviderClient, "generate_json", fake_generate)
     answer = await authenticated_db_client.post(
@@ -662,10 +732,18 @@ async def test_chat_result_composes_generic_schema_declared_tool(
     )
     assert answer.status_code == 200, answer.text
     assert answer.json()["generated"] is True
-    assert "INC-42" in answer.json()["answer_text"]
-    assert model_inputs[0]["evidence"] == {
-        "ticket_id": "INC-42",
-        "priority": 2,
-    }
+    assert answer.json()["answer_text"] == answer_text
+    evidence = model_inputs[0]["evidence"]
+    if large_docs:
+        rows = evidence["results"]
+        assert 1 < len(rows) < 10
+        assert rows[0]["title"] == "WSL guide 0"
+        assert rows[0]["contentUrl"] == "https://learn.microsoft.com/docs/0"
+        assert rows[0]["content"]
+        assert len(json.dumps(
+            evidence, ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")) <= 6144
+    else:
+        assert evidence == {"ticket_id": "INC-42", "priority": 2}
     assert "DONT_SEND_SECRET" not in str(model_inputs)
     assert "DONT_SEND_UNDECLARED" not in str(model_inputs)

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from app.services.agent_run_chat_result import (
+    CHAT_EVIDENCE_MAX_BYTES,
+    _bounded_schema_evidence,
     _extract_pets_list,
     _is_factory_runtime_wrapper,
     _project_pets,
     _schema_declared_evidence,
     _schema_validation_payload,
+    _utf8_json_size,
 )
 
 
@@ -128,3 +131,93 @@ def test_schema_declared_evidence_nested_pet_fields_only() -> None:
     safe = _schema_declared_evidence(raw, schema)
     assert safe == {"id": 1, "name": "Alpha", "status": "available"}
     assert "NOT_FOR_MODEL" not in str(safe)
+
+
+_DOCUMENT_SCHEMA = {
+    "type": "object",
+    "required": ["results"],
+    "properties": {
+        "results": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string"},
+                    "title": {"type": "string"},
+                    "contentUrl": {"type": ["string", "null"]},
+                    "api_key": {"type": "string"},
+                    "metadata": {"type": "string"},
+                    "requestState": {"type": "string"},
+                },
+            },
+        },
+    },
+}
+
+
+def test_large_document_projection_retains_ranked_rows_under_utf8_budget() -> None:
+    raw = {"results": [
+        {
+            "title": f"WSL guide {i}",
+            "content": ("한글 문서 내용과 이스케이프 \\ \" " * 500),
+            "contentUrl": f"https://learn.microsoft.com/docs/{i}",
+            "api_key": "NEVER_SEND_CREDENTIAL",
+            "metadata": "NEVER_SEND_META",
+            "requestState": "NEVER_SEND_STATE",
+            "undeclared": "NEVER_SEND_UNKNOWN",
+        }
+        for i in range(10)
+    ]}
+    original_size = _utf8_json_size(raw)
+    assert original_size > CHAT_EVIDENCE_MAX_BYTES
+    safe, truncated = _bounded_schema_evidence(raw, _DOCUMENT_SCHEMA)
+    assert truncated
+    assert safe is not None
+    assert 1 < len(safe["results"]) < 10
+    assert _utf8_json_size(safe) <= CHAT_EVIDENCE_MAX_BYTES
+    for index, item in enumerate(safe["results"]):
+        assert item["title"] == f"WSL guide {index}"
+        assert item["contentUrl"] == raw["results"][index]["contentUrl"]
+        assert raw["results"][index]["content"].startswith(item["content"])
+        assert 0 < len(item["content"]) <= 400
+    assert "NEVER_SEND" not in str(safe)
+    assert _utf8_json_size(raw) == original_size
+
+
+def test_projection_does_not_slice_or_forward_unsafe_urls() -> None:
+    urls = [
+        "https://user:password@example.org/doc",
+        "https://example.org/doc?token=private",
+        "https://example.org/doc#private",
+        "https://example.org/" + "a" * 500,
+        "javascript:alert(1)",
+        " https://example.org/doc",
+        "https://example.org/\\invalid",
+        "https://example.org/\ninvalid",
+    ]
+    for url in urls:
+        safe, _ = _bounded_schema_evidence(
+            {"results": [{"title": "Guide", "contentUrl": url}]}, _DOCUMENT_SCHEMA,
+        )
+        assert safe == {"results": [{"title": "Guide"}]}
+
+
+def test_empty_and_redacted_results_do_not_invent_evidence() -> None:
+    assert _bounded_schema_evidence({"results": []}, _DOCUMENT_SCHEMA) == (None, False)
+    safe, _ = _bounded_schema_evidence({
+        "results": [{"content": "prefix [REDACTED] suffix"}],
+    }, _DOCUMENT_SCHEMA)
+    assert safe is None
+
+
+def test_projection_preserves_zero_false_and_ignores_unsupported_schema() -> None:
+    schema = {"type": "object", "properties": {
+        "count": {"type": "integer"},
+        "enabled": {"type": "boolean"},
+        "opaque": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+    }}
+    safe, truncated = _bounded_schema_evidence(
+        {"count": 0, "enabled": False, "opaque": "unknown"}, schema,
+    )
+    assert safe == {"count": 0, "enabled": False}
+    assert not truncated
