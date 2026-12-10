@@ -698,8 +698,9 @@ POST   /agents/{agent_id}/versions/{version_id}/deprecate
 
 - `POST /agents` sets `owner_id` (and `created_by`) from the authenticated Session principal. Clients must not supply `owner_id`.
 - Default `visibility` is `PRIVATE` (`PRIVATE` / `RESTRICTED` / `INTERNAL`).
-- `GET /agents` and `GET /agents/{agent_id}` expose `INTERNAL` Agents to any authenticated actor, and `PRIVATE` / `RESTRICTED` only to the owner. Non-visible Agents return `404 NOT_FOUND` (not `403`).
-- Mutations (`PATCH`, `DELETE`, version create/validate/publish/deprecate, Tool Grant `PUT`) require ownership; non-owners receive `404 NOT_FOUND`.
+- MCP-SEC-03A: all registry GET endpoints (Agent list/detail, version list/detail, Tool Grant list) require live ACTIVE User + `agent.read`. All registry POST/PATCH/DELETE/PUT endpoints require live ACTIVE User + `agent.manage`. Permission is resolved from current DB Roles per request, not from a Session snapshot or client header. Missing permission returns `403 AUTH_FORBIDDEN` before registry lookup/mutation. ADMIN membership, ownership and ResourceGrant do not substitute for these Permission codes; `agent.manage` does not imply `agent.read` or vice versa.
+- With `agent.read`, registry GET exposes `INTERNAL` Agents to authenticated actors, and `PRIVATE` / `RESTRICTED` only to the owner. Non-visible Agents return `404 NOT_FOUND` (not `403`).
+- With `agent.manage`, mutations (`PATCH`, `DELETE`, version create/validate/publish/deprecate, Tool Grant `PUT`) additionally require ownership; non-owners receive `404 NOT_FOUND`. Existing CSRF, version lifecycle and optimistic concurrency rules remain unchanged. No permission seed/grant migration; verify actual operator permissions before deployment. Scope is the registry router only; Agent Run, Workflow, Schedule and execution authorization are unchanged.
 - Agent Run `GET /agent-requests/available-agents` uses the same visibility rule for runnable `ACTIVE` + current `PUBLISHED` Agents.
 
 ### Delete

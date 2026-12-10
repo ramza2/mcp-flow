@@ -14,7 +14,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 USERS = "/api/v1/users"
 ROLES = "/api/v1/roles"
 PERMS = "/api/v1/permissions"
-AGENTS = "/api/v1/agents"
 
 
 @pytest.fixture
@@ -89,13 +88,20 @@ async def _seed_mcp_tool(
         return tool.id, server.id
 
 
-async def _seed_agent(client: AsyncClient) -> str:
-    response = await client.post(
-        AGENTS,
-        json={"name": "Grant Agent", "description": "g", "visibility": "PRIVATE"},
-    )
-    assert response.status_code == 201, response.text
-    return response.json()["id"]
+async def _seed_agent(client: AsyncClient, db_session_factory) -> str:
+    # ResourceGrant existence test needs a fixture Agent, not Agent API permission.
+    from app.schemas.agent import AgentCreate
+    from app.services.agent import AgentService
+
+    info = await client.get("/api/v1/auth/session")
+    assert info.status_code == 200, info.text
+    owner_id = uuid.UUID(info.json()["user"]["id"])
+    async with db_session_factory() as session:
+        agent = await AgentService(session).create(
+            AgentCreate(name="Grant Agent", description="g", visibility="PRIVATE"),
+            owner_id=owner_id,
+        )
+        return str(agent.id)
 
 
 @pytest.mark.asyncio
@@ -483,7 +489,7 @@ async def test_resource_grant_existence_and_workflow_fail_closed(
     assert workflow.status_code == 422, workflow.text
     assert "does not exist" in workflow.json()["error"]["message"].lower()
 
-    agent_id = await _seed_agent(db_client)
+    agent_id = await _seed_agent(db_client, db_session_factory)
     tool_id, server_id = await _seed_mcp_tool(db_session_factory)
     for resource_type, resource_id in (
         ("AGENT", agent_id),
