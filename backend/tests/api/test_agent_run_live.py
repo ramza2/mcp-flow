@@ -377,44 +377,127 @@ async def test_agent_run_planning_bridge_is_owner_scoped_and_stage_gated(
 
 
 @pytest.mark.asyncio
-async def test_agent_run_progress_is_safe_projection_without_binding_values(
+async def test_agent_run_progress_projects_only_safe_binding_values(
     authenticated_db_client: AsyncClient,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from app.repositories.mcp_server import MCPServerRepository
+    from app.repositories.mcp_tool import MCPToolRepository
+
     agent_id, _ = await _seed_runnable(db_session_factory)
+    async with db_session_factory() as session:
+        server = await MCPServerRepository(session).create(
+            code="preview-server", name="Preview MCP", transport_type="STREAMABLE_HTTP",
+            endpoint_url="https://mcp.test/mcp",
+        )
+        tools = MCPToolRepository(session)
+        tool = await tools.create_tool(
+            mcp_server_id=server.id, remote_name="docs_search", display_name="공식 문서 검색",
+        )
+        companion = await tools.create_tool(
+            mcp_server_id=server.id, remote_name="docs_detail", display_name="문서 상세 조회",
+        )
+        version = await tools.create_version(
+            mcp_tool_id=tool.id, version_no=1, content_hash="a" * 64,
+            validation_status="VALID", input_schema={"properties": {"query": {"type": "string"}}},
+        )
+        companion_version = await tools.create_version(
+            mcp_tool_id=companion.id, version_no=1, content_hash="b" * 64,
+            validation_status="VALID", input_schema={"properties": {"id": {"type": "string"}}},
+        )
+        await session.commit()
+        tool_id, version_id = tool.id, version.id
+        companion_id, companion_version_id = companion.id, companion_version.id
     response = await authenticated_db_client.post(
         "/api/v1/agent-requests",
-        json={"agent_id": str(agent_id), "request_text": "자료를 요약해 줘"},
+        json={"agent_id": str(agent_id), "request_text": "WSL2 development 자료를 요약해 줘"},
     )
     assert response.status_code == 201
     request_id = response.json()["id"]
     now = datetime.now(UTC)
     secret = "MUST_NOT_APPEAR_PRIVATE_SECRET"
+    plan_id = uuid.uuid4()
+    plan_hash = "a" * 64
+    validation_hash = plan_hash
 
     async def fake_parameter(self, request_uuid: uuid.UUID):
         assert request_uuid == uuid.UUID(request_id)
         return SimpleNamespace(
             id=uuid.uuid4(), tool_version_id=uuid.uuid4(),
             is_complete=True, missing_fields=[], created_at=now,
-            bindings_snapshot={"password": secret},
+            input_schema_snapshot={"properties": {
+                "query": {"type": "string"},
+                "limit": {"type": "integer"},
+                "password": {"type": "string"},
+                "token": {"type": "string"},
+                "city": {"type": "string", "writeOnly": True},
+                "payload": {"type": "object"},
+                "keyword": {"type": "string"},
+                "search": {"type": "string"},
+            }},
+            bindings_snapshot={
+                "query": {"provenance": "USER_EXPLICIT", "binding": {
+                    "kind": "LITERAL", "value": "WSL2 development",
+                }},
+                "limit": {"binding": {"kind": "LITERAL", "value": 5}},
+                "password": {"binding": {"kind": "LITERAL", "value": secret}},
+                "token": {"binding": {"kind": "SECRET_REF", "secret_id": secret}},
+                "city": {"binding": {"kind": "LITERAL", "value": secret}},
+                "payload": {"binding": {"kind": "LITERAL", "value": {"x": secret}}},
+                "keyword": {"binding": {"kind": "LITERAL", "value": "Bearer " + secret}},
+                "search": {"binding": {"kind": "LITERAL", "value": "hidden generated text"}},
+            },
         )
 
     async def fake_plan(self, request_uuid: uuid.UUID):
         assert request_uuid == uuid.UUID(request_id)
         return SimpleNamespace(
-            id=uuid.uuid4(), plan_hash="a" * 64, created_at=now,
+            id=plan_id, plan_hash=plan_hash, created_at=now,
             plan_snapshot={
-                "goal": "문서 검색", "steps": [{"name": "도구 실행", "config": {"token": secret}}],
+                "goal": "문서 검색", "steps": [
+                    {"id": "tool_1", "name": "도구 실행", "type": "TOOL", "config": {
+                        "tool_version_id": str(version_id), "bindings": {
+                            "query": {"kind": "LITERAL", "value": "WSL2 development"},
+                        },
+                    }},
+                    {"id": "tool_2", "name": "상세", "type": "TOOL", "config": {
+                        "tool_version_id": str(companion_version_id), "bindings": {
+                            "id": {"kind": "STEP_OUTPUT", "step_id": "tool_1", "path": secret},
+                        },
+                    }},
+                ],
             },
         )
+
+    async def fake_refs(self, run_id: uuid.UUID):
+        assert run_id == plan_id
+        return [
+            SimpleNamespace(step_key="tool_1", mcp_tool_version_id=version_id),
+            SimpleNamespace(step_key="tool_2", mcp_tool_version_id=companion_version_id),
+        ]
 
     async def fake_validation(self, request_uuid: uuid.UUID):
         assert request_uuid == uuid.UUID(request_id)
         return SimpleNamespace(
             id=uuid.uuid4(), decision="WAITING_CONFIRMATION",
             confirmation_required=True, errors=[], warnings=[],
-            created_at=now, policy_snapshot={"token": secret},
+            plan_generation_run_id=plan_id, plan_hash=validation_hash,
+            created_at=now, policy_snapshot={
+                "schema_version": "agent_request_sequential_policy.v1",
+                "token": secret,
+                "tool_steps": {
+                    "tool_1": {"tool_version_id": str(version_id), "policy": {"tool_policy": {
+                        "mcp_tool_id": str(tool_id), "risk_class": "READ_ONLY",
+                        "requires_confirmation": True, "requires_approval": False,
+                    }}},
+                    "tool_2": {"tool_version_id": str(companion_version_id), "policy": {
+                        "tool_policy": {
+                            "mcp_tool_id": str(companion_id), "risk_class": "READ_ONLY",
+                        },
+                    }},
+                },
+            },
         )
 
     async def fake_clarification(self, request_uuid: uuid.UUID):
@@ -437,6 +520,7 @@ async def test_agent_run_progress_is_safe_projection_without_binding_values(
     monkeypatch.setattr(
         PlanGenerationRepository, "get_latest_for_agent_request", fake_plan
     )
+    monkeypatch.setattr(PlanGenerationRepository, "get_tool_refs_for_run", fake_refs)
     monkeypatch.setattr(
         PlanValidationRepository, "get_latest_for_agent_request", fake_validation
     )
@@ -448,14 +532,34 @@ async def test_agent_run_progress_is_safe_projection_without_binding_values(
     )
     assert result.status_code == 200, result.text
     data = result.json()
+    fields = {row["name"]: row for row in data["parameter_build"]["arguments"]}
+    assert fields["query"]["display_value"] == "WSL2 development"
+    assert fields["limit"]["display_value"] == "5"
+    assert fields["token"]["display_kind"] == "SECRET"
+    for name in ("password", "token", "city", "payload", "keyword", "search"):
+        assert fields[name]["display_value"] is None
     assert data["plan"]["goal"] == "문서 검색"
-    assert data["plan"]["step_names"] == ["도구 실행"]
+    assert data["plan"]["step_names"] == ["도구 실행", "상세"]
+    first, second = data["plan"]["preview_steps"]
+    assert first["tool_name"] == "공식 문서 검색"
+    assert first["arguments"][0]["display_value"] == "WSL2 development"
+    assert first["risk_class"] == "READ_ONLY"
+    assert first["requires_confirmation"] is True
+    assert second["tool_name"] == "문서 상세 조회"
+    assert second["arguments"][0]["display_kind"] == "STEP_OUTPUT"
+    assert second["arguments"][0]["display_value"] is None
+    assert second["requires_approval"] is None
     assert data["validation"]["decision"] == "WAITING_CONFIRMATION"
     assert data["open_clarification"]["fields"][0]["value_type"] == "boolean"
     assert secret not in result.text
     assert "bindings_snapshot" not in result.text
     assert "plan_snapshot" not in result.text
     assert "response_payload" not in result.text
+    assert "hidden generated text" not in result.text
+    validation_hash = "b" * 64
+    stale = await authenticated_db_client.get(f"/api/v1/agent-requests/{request_id}/progress")
+    assert stale.status_code == 200, stale.text
+    assert all(step["risk_class"] is None for step in stale.json()["plan"]["preview_steps"])
 
 
 @pytest.mark.asyncio

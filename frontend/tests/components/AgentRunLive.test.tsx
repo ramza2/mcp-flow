@@ -282,6 +282,41 @@ describe('AgentRunLive — chat phase 1', () => {
     expect(screen.queryByText('실제 실행 상세')).toBeNull();
   });
 
+  it('shows projected arguments and ordered tool steps before manual confirmation', async () => {
+    mocks.latest.mockResolvedValue(row('READY'));
+    mocks.getSelection.mockResolvedValue({ request: row('READY'), selection: selection() });
+    mocks.progress.mockResolvedValue(stage('READY', {
+      parameter_build: {
+        id: 'parameter', tool_version_id: toolVersionId, is_complete: true, missing_fields: [],
+        arguments: [
+          { name: 'query', display_kind: 'VALUE', display_value: 'WSL2 development' },
+          { name: 'token', display_kind: 'SECRET', display_value: 'MUST_NOT_RENDER' },
+        ],
+      },
+      plan: {
+        id: 'plan', step_count: 2, step_names: ['도구1', '도구2'], preview_steps: [
+          { position: 1, tool_name: '공식 문서 검색', risk_class: 'READ_ONLY',
+            requires_confirmation: false, requires_approval: false, arguments: [] },
+          { position: 2, tool_name: '문서 상세 조회', risk_class: null,
+            requires_confirmation: null, requires_approval: null,
+            arguments: [{ name: 'id', display_kind: 'STEP_OUTPUT', display_value: null }] },
+        ],
+      },
+      safe_auto_execute: false,
+    }));
+    renderLive(`/run/${conversationId}`);
+    expect(await screen.findByRole('region', { name: '실행 계획 미리보기' })).toBeInTheDocument();
+    expect(screen.getByText('WSL2 development')).toBeInTheDocument();
+    expect(screen.getByText('비밀 참조 (값 숨김)')).toBeInTheDocument();
+    expect(screen.queryByText('MUST_NOT_RENDER')).toBeNull();
+    expect(screen.getByText('1. 공식 문서 검색')).toBeInTheDocument();
+    expect(screen.getByText('2. 문서 상세 조회')).toBeInTheDocument();
+    expect(screen.getByText('이전 실행 단계 결과에서 결정')).toBeInTheDocument();
+    expect(screen.getByText(/위험도: 읽기 전용/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '실제 업무 실행 시작' })).toBeDisabled();
+    expect(mocks.createExecution).not.toHaveBeenCalled();
+  });
+
   it('does not auto-execute when safe_auto_execute is false', async () => {
     mocks.latest.mockResolvedValue(row('READY'));
     mocks.getSelection.mockResolvedValue({ request: row('READY'), selection: selection() });

@@ -82,12 +82,30 @@ export function getConversationLatestAgentRun(conversationId: string, signal?: A
 }
 
 
+export interface AgentRunArgumentPreviewDto {
+  name: string;
+  display_value: string | null;
+  display_kind: string;
+}
+
+export interface AgentRunStepPreviewDto {
+  position: number;
+  tool_name: string | null;
+  arguments: AgentRunArgumentPreviewDto[];
+  arguments_truncated: boolean;
+  risk_class: string | null;
+  requires_confirmation: boolean | null;
+  requires_approval: boolean | null;
+}
+
 export interface AgentRunParameterDto {
   id: string;
   tool_version_id: string;
   is_complete: boolean;
   missing_fields: string[];
   created_at: string;
+  arguments?: AgentRunArgumentPreviewDto[];
+  arguments_truncated?: boolean;
 }
 
 export interface AgentRunPlanDto {
@@ -97,6 +115,8 @@ export interface AgentRunPlanDto {
   step_names: string[];
   step_count: number;
   created_at: string;
+  preview_steps?: AgentRunStepPreviewDto[];
+  preview_truncated?: boolean;
 }
 
 export interface AgentRunValidationDto {

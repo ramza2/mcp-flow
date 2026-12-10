@@ -20,6 +20,7 @@ import {
   selectToolForAgentRun,
   submitAgentRun,
   validateAgentRunPlan,
+  type AgentRunArgumentPreviewDto,
   type AgentRunChatResultDto,
   type AgentRunProgressDto,
   type AgentRunQuestionFieldDto,
@@ -38,6 +39,44 @@ import {
   openExecutionEventsStream,
 } from '../../api/executionEvents';
 import type { JsonValue } from '../../api/types';
+
+function ArgumentPreview({ rows, truncated }: {
+  rows: AgentRunArgumentPreviewDto[];
+  truncated?: boolean;
+}) {
+  const labels: Record<string, string> = {
+    SECRET: '비밀 참조 (값 숨김)',
+    STEP_OUTPUT: '이전 실행 단계 결과에서 결정',
+    RUNTIME: '실행 시 결정',
+    HIDDEN: '값 비공개',
+  };
+  return (
+    <div className="space-y-1">
+      {rows.length === 0 ? <p className="text-xs text-slate-500">표시할 입력값 없음</p> : (
+        <dl className="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-x-3 gap-y-1 text-xs">
+          {rows.map((row, index) => (
+            <div key={index} className="contents">
+              <dt className="font-mono break-all">{row.name}</dt>
+              <dd className="break-words whitespace-pre-wrap">
+                {row.display_kind === 'VALUE' && typeof row.display_value === 'string'
+                  ? row.display_value : labels[row.display_kind] ?? '값 비공개'}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      {truncated && <p className="text-xs text-slate-500">일부 입력만 표시합니다.</p>}
+    </div>
+  );
+}
+
+const previewRiskLabel: Record<string, string> = {
+  READ_ONLY: '읽기 전용',
+  IDEMPOTENT_WRITE: '변경 작업 (멱등)',
+  NON_IDEMPOTENT_WRITE: '변경 작업 (비멱등)',
+  DESTRUCTIVE: '파괴적 작업',
+  UNKNOWN: '위험도 미확인',
+};
 
 type ChatRole = 'user' | 'assistant' | 'system';
 
@@ -1040,6 +1079,55 @@ export default function AgentRunLive() {
             {message.text}
           </div>
         ))}
+
+        {request && progress?.request.id === request.id && (
+          progress.parameter_build || progress.plan
+        ) && (
+          <section aria-label="실행 계획 미리보기" className="rounded-lg border border-slate-200 bg-white p-3 space-y-3">
+            <h3 className="text-sm font-semibold">실행 계획 미리보기</h3>
+            <p className="text-xs text-slate-600">저장된 입력과 계획의 표시용 요약입니다. 실행 완료 또는 실행 허가를 뜻하지 않습니다.</p>
+            {selection?.selected_tool_name && (
+              <p className="text-sm break-words">선택된 기능: {selection.selected_tool_name}
+                {selection.confidence !== null && ` · 선택 신뢰도 ${Math.round(selection.confidence * 100)}%`}
+              </p>
+            )}
+            {progress.parameter_build && (
+              <div className="space-y-1">
+                <h4 className="text-xs font-semibold">준비된 입력값</h4>
+                <ArgumentPreview rows={progress.parameter_build.arguments ?? []} truncated={progress.parameter_build.arguments_truncated} />
+                {progress.parameter_build.missing_fields.length > 0 && (
+                  <p className="text-xs text-amber-800 break-words">추가 입력 필요: {progress.parameter_build.missing_fields.join(', ')}</p>
+                )}
+              </div>
+            )}
+            {progress.plan && (
+              <div className="space-y-2">
+                <h4 className="text-xs font-semibold">계획 단계 ({progress.plan.step_count}개)</h4>
+                {(progress.plan.preview_steps?.length ?? 0) > 0 ? (
+                  <ol className="space-y-2">
+                    {progress.plan.preview_steps?.map(step => (
+                      <li key={step.position} className="rounded border border-slate-100 p-2 space-y-1">
+                        <p className="text-sm break-words">{step.position}. {step.tool_name ?? '기능 이름 확인 불가'}</p>
+                        <p className="text-xs text-slate-600">
+                          위험도: {previewRiskLabel[step.risk_class ?? ''] ?? '검증 정보 없음'}
+                          {' · '}확인 정책: {step.requires_confirmation == null ? '미확인' : step.requires_confirmation ? '필요' : '불필요'}
+                          {' · '}승인 정책: {step.requires_approval == null ? '미확인' : step.requires_approval ? '필요' : '불필요'}
+                        </p>
+                        <ArgumentPreview rows={step.arguments} truncated={step.arguments_truncated} />
+                      </li>
+                    ))}
+                  </ol>
+                ) : (
+                  <ol className="list-decimal list-inside text-xs space-y-1">
+                    {progress.plan.step_names.map((name, index) => <li key={index}>{name}</li>)}
+                  </ol>
+                )}
+                {progress.plan.preview_truncated && <p className="text-xs">일부 계획 단계만 표시합니다.</p>}
+                <p className="text-xs text-slate-500">최종 실행 여부는 서버의 권한·확인·승인 검증에 따릅니다.</p>
+              </div>
+            )}
+          </section>
+        )}
 
         {progress?.open_clarification && (
           <div className="mr-4 rounded-lg border border-amber-200 bg-amber-50 p-3 space-y-3">
