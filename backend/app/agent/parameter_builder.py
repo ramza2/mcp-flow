@@ -14,6 +14,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.audit.sanitize import _is_sensitive_key
 from app.core.errors import AppError
 from app.domain.enums import (
     AgentRequestStatus,
@@ -21,6 +22,7 @@ from app.domain.enums import (
     BindingKind,
     ClarificationRequestType,
     ParameterProvenance,
+    RiskClass,
     ToolVersionValidationStatus,
 )
 from app.models.conversation import AgentRequest
@@ -128,9 +130,11 @@ class ParameterBuilderService:
             )
 
         candidates = await self._selections.list_candidates_for_run(run.id)
-        if not any(
-            c.tool_version_id == run.selected_tool_version_id for c in candidates
-        ):
+        selected_candidate = next(
+            (c for c in candidates if c.tool_version_id == run.selected_tool_version_id),
+            None,
+        )
+        if selected_candidate is None:
             await self._fail_and_raise(
                 request.id,
                 message=(
@@ -194,6 +198,19 @@ class ParameterBuilderService:
             properties=properties,
             required=required,
         )
+        # A schema-optional search/filter can still be essential to this
+        # particular request. Never guess its value or change the Tool schema.
+        guarded_field = _unresolved_single_text_input(
+            entities=list(structured.entities),
+            properties=properties,
+            required=required,
+            bindings=bindings,
+            risk_class=selected_candidate.risk_class,
+        )
+        if guarded_field is not None:
+            bindings.pop(guarded_field, None)
+            if guarded_field not in missing_fields:
+                missing_fields.append(guarded_field)
         is_complete = len(missing_fields) == 0
         bindings_snapshot = {
             name: binding.model_dump(mode="json") for name, binding in bindings.items()
@@ -244,6 +261,11 @@ class ParameterBuilderService:
             question_schema = _project_missing_question_schema(
                 properties, missing_fields
             )
+            if guarded_field is not None:
+                question_schema["properties"][guarded_field] = {
+                    **question_schema["properties"][guarded_field],
+                    "pattern": r"\S",
+                }
             prompt_text = f"추가 입력이 필요합니다: {', '.join(missing_fields)}"
             await self._parameter_builds.create(
                 agent_request_id=agent_request_id,
@@ -522,6 +544,65 @@ def _map_entities_to_bindings(
             seen_missing.add(name)
             deduped.append(name)
     return bindings, deduped
+
+
+def _unresolved_single_text_input(
+    *,
+    entities: list[StructuredRequestEntity],
+    properties: dict[str, Any],
+    required: list[str],
+    bindings: dict[str, ParameterBinding],
+    risk_class: str,
+) -> str | None:
+    """Conservative per-request guard, not a new required-input schema rule.
+
+    Only a READ_ONLY candidate with one optional, non-sensitive string input,
+    no meaningful default, and explicit unresolved text evidence is eligible.
+    Do not infer which of multiple optional filters the user intended.
+    """
+    if risk_class != RiskClass.READ_ONLY.value or required or len(properties) != 1:
+        return None
+    name, schema = next(iter(properties.items()))
+    if (
+        _is_sensitive_key(name)
+        or not isinstance(schema, dict)
+        or schema.get("type") != "string"
+        or schema.get("default") not in (None, "")
+        or schema.get("pattern") not in (None, r"\S")
+    ):
+        return None
+    # Keep secret references and their existing clarification semantics intact.
+    matching = [
+        e for e in entities if _normalize_name(e.name) == _normalize_name(name)
+    ]
+    if any(e.source == ParameterProvenance.SECRET_REFERENCE for e in matching):
+        return None
+    existing = bindings.get(name)
+    if existing is not None:
+        binding = existing.binding
+        if not isinstance(binding, LiteralBindingValue):
+            return None
+        if isinstance(binding.value, str) and binding.value.strip():
+            return None
+    # A directly named invalid explicit/confirmed input also needs correction.
+    if any(
+        e.source in (
+            ParameterProvenance.USER_EXPLICIT,
+            ParameterProvenance.CONVERSATION_CONFIRMED,
+        )
+        for e in matching
+    ):
+        return name
+    if any(
+        e.source == ParameterProvenance.USER_EXPLICIT
+        and not _is_sensitive_key(e.name)
+        and isinstance(e.value, str)
+        and bool(e.value.strip())
+        for e in entities
+        if _normalize_name(e.name) != _normalize_name(name)
+    ):
+        return name
+    return None
 
 
 def _parse_secret_id(value: Any) -> UUID | None:

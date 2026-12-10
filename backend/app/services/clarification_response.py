@@ -736,6 +736,19 @@ def _validate_against_question_schema(
                 ),
                 status_code=400,
             )
+        # Parameter Builder's bounded optional-text clarification uses this
+        # exact nonblank pattern. Do not evaluate arbitrary remote regexes here.
+        if (
+            schema_type == "string"
+            and prop.get("pattern") == r"\S"
+            and isinstance(value, str)
+            and not value.strip()
+        ):
+            raise AppError(
+                code="VALIDATION_ERROR",
+                message=f"field={key!r}에 공백이 아닌 문자열을 입력해야 합니다.",
+                status_code=400,
+            )
     return exact_payload
 
 

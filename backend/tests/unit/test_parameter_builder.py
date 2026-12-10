@@ -85,6 +85,7 @@ async def _seed_building_parameters(
     include_candidate: bool = True,
     selected_tool_version_id: uuid.UUID | None = None,
     decision: str = "AUTO_SELECT",
+    candidate_risk: str = "READ_ONLY",
     create_selection_run: bool = True,
     leave_status: str = AgentRequestStatus.BUILDING_PARAMETERS.value,
 ) -> dict[str, Any]:
@@ -243,7 +244,7 @@ async def _seed_building_parameters(
                         "retrieval_score": 0.9,
                         "llm_fit_score": 0.95,
                         "reason_summary": "fit",
-                        "risk_class": "READ_ONLY",
+                        "risk_class": candidate_risk,
                     }
                 ],
             )
@@ -805,3 +806,146 @@ async def test_restart_recovery_from_durable_run(db_session: AsyncSession) -> No
     assert validated.root["location"].binding.value == "서울"
     assert validated.model_dump(mode="json") == recovered.bindings_snapshot
     assert "root" not in validated.model_dump(mode="json")
+
+
+@pytest.mark.asyncio
+async def test_unmapped_optional_text_waits_and_accepts_only_nonblank_confirmation(
+    db_session: AsyncSession,
+) -> None:
+    """OPS-MCP-01F: no valid alignment must not become an empty search."""
+    from app.schemas.clarification import ClarificationResponseSubmit
+    from app.services.clarification_response import ClarificationResponseService
+
+    topic = "WSL2 개발 환경 구성 방법"
+    seeded = await _seed_building_parameters(
+        db_session,
+        required=[],
+        input_schema={"type": "object", "properties": {
+            "query": {"type": "string", "default": None},
+        }},
+        entities=[{"name": "topic", "value": topic, "source": "USER_EXPLICIT"}],
+    )
+    rid = seeded["request_id"]
+    outcome = await ParameterBuilderService(db_session).build(agent_request_id=rid)
+    assert not outcome.is_complete
+    assert outcome.agent_request_status == AgentRequestStatus.WAITING_INPUT
+    assert outcome.missing_fields == ["query"]
+    assert outcome.bindings == {}
+    run = await ParameterBuildRepository(db_session).get_latest_for_agent_request(rid)
+    assert run is not None
+    assert run.is_complete is False
+    assert run.bindings_snapshot == {}
+    assert run.missing_fields == ["query"]
+    clarification = await ClarificationRequestRepository(
+        db_session
+    ).get_open_for_agent_request(rid)
+    assert clarification is not None
+    assert clarification.question_schema["required"] == ["query"]
+    assert clarification.question_schema["properties"]["query"]["pattern"] == r"\S"
+    request = await AgentRequestRepository(db_session).get(rid)
+    assert request is not None
+    # Rejected submissions roll back the session and expire ORM instances.
+    # Keep scalar identities before the first submission, then reload via await.
+    clarification_id = clarification.id
+    requester_id = request.requester_id
+    service = ClarificationResponseService(db_session)
+    for value in ("", "   ", None, 42):
+        with pytest.raises(AppError) as exc:
+            await service.submit_response(
+                agent_request_id=rid,
+                clarification_id=clarification_id,
+                requester_id=requester_id,
+                body=ClarificationResponseSubmit(response_payload={"query": value}),
+            )
+        assert exc.value.code == "VALIDATION_ERROR"
+        pending = await ClarificationRequestRepository(
+            db_session
+        ).get_open_for_agent_request(rid)
+        assert pending is not None
+        assert pending.id == clarification_id
+        waiting = await AgentRequestRepository(db_session).get(rid)
+        assert waiting is not None
+        assert waiting.status == AgentRequestStatus.WAITING_INPUT.value
+        assert waiting.missing_fields == ["query"]
+
+    resumed = await service.submit_response(
+        agent_request_id=rid,
+        clarification_id=clarification_id,
+        requester_id=requester_id,
+        body=ClarificationResponseSubmit(response_payload={"query": topic}),
+    )
+    assert resumed.agent_request_status == AgentRequestStatus.RETRIEVING
+    request = await AgentRequestRepository(db_session).get(rid)
+    assert request is not None
+    structured = StructuredRequestV1.model_validate(request.structured_request)
+    confirmed = next(e for e in structured.entities if e.name == "query")
+    assert confirmed.value == topic
+    assert confirmed.source == ParameterProvenance.CONVERSATION_CONFIRMED
+
+
+@pytest.mark.parametrize("value", [None, "", "  ", 42])
+@pytest.mark.asyncio
+async def test_named_optional_invalid_literal_waits(
+    db_session: AsyncSession, value: Any,
+) -> None:
+    seeded = await _seed_building_parameters(
+        db_session,
+        required=[],
+        input_schema={"type": "object", "properties": {
+            "query": {"type": "string"},
+        }},
+        entities=[{"name": "query", "value": value, "source": "USER_EXPLICIT"}],
+    )
+    result = await ParameterBuilderService(db_session).build(
+        agent_request_id=seeded["request_id"],
+    )
+    assert result.agent_request_status == AgentRequestStatus.WAITING_INPUT
+    assert result.missing_fields == ["query"]
+    assert result.bindings == {}
+
+
+@pytest.mark.parametrize("case", [
+    "bound", "no_entities", "no_properties", "multiple_optional",
+    "write", "default", "non_text", "sensitive", "model_only",
+])
+@pytest.mark.asyncio
+async def test_single_text_guard_preserves_other_optional_semantics(
+    db_session: AsyncSession, case: str,
+) -> None:
+    props: dict[str, Any] = {"query": {"type": "string"}}
+    entities = [{"name": "topic", "value": "WSL2", "source": "USER_EXPLICIT"}]
+    if case == "bound":
+        entities.append({
+            "name": "query", "value": "WSL2", "source": "CONVERSATION_CONFIRMED",
+        })
+    elif case == "no_entities":
+        entities = []
+    elif case == "no_properties":
+        props = {}
+    elif case == "multiple_optional":
+        props["language"] = {"type": "string"}
+    elif case == "default":
+        props["query"]["default"] = "all"
+    elif case == "non_text":
+        props["query"] = {"type": "integer"}
+    elif case == "sensitive":
+        props = {"api_key": {"type": "string"}}
+    elif case == "model_only":
+        entities[0]["source"] = "MODEL_DERIVED"
+    seeded = await _seed_building_parameters(
+        db_session,
+        required=[],
+        input_schema={"type": "object", "properties": props},
+        entities=entities,
+        candidate_risk="IDEMPOTENT_WRITE" if case == "write" else "READ_ONLY",
+    )
+    result = await ParameterBuilderService(db_session).build(
+        agent_request_id=seeded["request_id"],
+    )
+    assert result.is_complete
+    assert result.agent_request_status == AgentRequestStatus.PLANNING
+    assert result.missing_fields == []
+    if case == "bound":
+        assert set(result.bindings) == {"query"}
+    else:
+        assert result.bindings == {}
