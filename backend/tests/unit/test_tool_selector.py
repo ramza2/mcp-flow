@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -39,6 +40,8 @@ def _descriptor(
     tool_version_id: uuid.UUID | None = None,
     name: str = "weather_lookup",
     required_inputs: tuple[str, ...] = ("location",),
+    optional_inputs: tuple[str, ...] = (),
+    risk_class: str = RiskClass.READ_ONLY.value,
     retrieval_score: float = 0.9,
     description: str | None = "lookup weather",
 ) -> ToolCandidateDescriptor:
@@ -48,9 +51,9 @@ def _descriptor(
         description=description,
         tags=("weather",),
         required_inputs=required_inputs,
-        optional_inputs=(),
+        optional_inputs=optional_inputs,
         output_summary="forecast",
-        risk_class=RiskClass.READ_ONLY.value,
+        risk_class=risk_class,
         retrieval_score=retrieval_score,
     )
 
@@ -1531,3 +1534,118 @@ async def test_destructive_confirmation_gate_not_bypassed_by_alignment(
     assert outcome.agent_request_status == AgentRequestStatus.WAITING_CONFIRMATION.value
     assert outcome.confidence is not None
     assert outcome.confidence.required_input_coverage == 1.0
+
+
+@pytest.mark.asyncio
+async def test_optional_search_topic_alignment_survives_to_parameter_builder(
+    db_session: AsyncSession,
+) -> None:
+    """OPS-MCP-01F: topic → optional query, preserving explicit value."""
+    from app.agent.parameter_builder import _map_entities_to_bindings
+
+    topic = "WSL2 개발 환경 구성 방법"
+    request_id, _, _ = await _seed_retrieving(
+        db_session,
+        request_text=f"{topic}에 관한 공식 기술문서를 검색해 줘",
+        entities=[{"name": "topic", "value": topic, "source": "USER_EXPLICIT"}],
+    )
+    desc = _descriptor(
+        name="microsoft_docs_search",
+        required_inputs=(),
+        optional_inputs=("query",),
+        retrieval_score=0.95,
+        description="Search technical documentation by topic",
+    )
+    candidates = [_candidate(desc, allow_auto_select=False)]
+    llm = _MockLLM([
+        _rerank_payload(candidates),
+        {"mappings": [{
+            "from_entity_name": "topic",
+            "to_required_input": "query",
+            "rationale": "the user supplied the search topic",
+        }]},
+    ])
+    outcome = await ToolSelectorService(
+        db_session,
+        model_provider=llm,  # type: ignore[arg-type]
+        tool_retrieval=_MockRetrieval(candidates),  # type: ignore[arg-type]
+    ).select(agent_request_id=request_id)
+    assert outcome.decision == "CONFIRM"
+    assert llm.calls == 2
+    prompt = json.loads(llm.messages[1][1]["content"])
+    assert prompt["MISSING_REQUIRED_INPUTS"] == []
+    assert prompt["MISSING_OPTIONAL_INPUTS"] == ["query"]
+    row = await AgentRequestRepository(db_session).get(request_id)
+    assert row is not None
+    assert row.status == AgentRequestStatus.WAITING_CONFIRMATION.value
+    structured = StructuredRequestV1.model_validate(row.structured_request)
+    bindings, missing = _map_entities_to_bindings(
+        entities=structured.entities,
+        properties={"query": {"type": "string", "default": None}},
+        required=[],
+    )
+    assert missing == []
+    assert set(bindings) == {"query"}
+    assert bindings["query"].model_dump(mode="json") == {
+        "provenance": "USER_EXPLICIT",
+        "binding": {"kind": "LITERAL", "value": topic},
+    }
+
+
+@pytest.mark.parametrize("case", [
+    "write", "no_inputs", "already_bound", "no_explicit_entity",
+])
+@pytest.mark.asyncio
+async def test_optional_alignment_does_not_widen_unneeded_calls(
+    db_session: AsyncSession, case: str,
+) -> None:
+    entities = [{"name": "topic", "value": "WSL2", "source": "USER_EXPLICIT"}]
+    if case == "already_bound":
+        entities = [{"name": "query", "value": "WSL2", "source": "USER_EXPLICIT"}]
+    elif case == "no_explicit_entity":
+        entities = []
+    request_id, _, _ = await _seed_retrieving(db_session, entities=entities)
+    desc = _descriptor(
+        required_inputs=(),
+        optional_inputs=() if case == "no_inputs" else ("query",),
+        risk_class=(
+            RiskClass.IDEMPOTENT_WRITE.value
+            if case == "write" else RiskClass.READ_ONLY.value
+        ),
+    )
+    candidates = [_candidate(desc, allow_auto_select=False)]
+    llm = _MockLLM(_rerank_payload(candidates))
+    outcome = await ToolSelectorService(
+        db_session,
+        model_provider=llm,  # type: ignore[arg-type]
+        tool_retrieval=_MockRetrieval(candidates),  # type: ignore[arg-type]
+    ).select(agent_request_id=request_id)
+    assert outcome.decision == "CONFIRM"
+    assert llm.calls == 1
+
+
+@pytest.mark.parametrize("target,value", [
+    ("undeclared", "WSL2"), ("query", None), ("query", " "),
+    ("api_key", "WSL2"),
+])
+def test_optional_alignment_rejects_invalid_target_or_empty_value(
+    target: str, value: Any,
+) -> None:
+    from app.agent.entity_alignment import (
+        EntityAlignmentMapping,
+        apply_entity_alignments,
+    )
+
+    structured = StructuredRequestV1.model_validate(_structured_dict(
+        entities=[{"name": "topic", "value": value, "source": "USER_EXPLICIT"}],
+    ))
+    assert apply_entity_alignments(
+        structured,
+        [EntityAlignmentMapping(
+            from_entity_name="topic", to_required_input=target,
+            rationale="candidate mapping",
+        )],
+        required_inputs=[],
+        optional_inputs=["query", "api_key"],
+        allow_optional=True,
+    ) is None
