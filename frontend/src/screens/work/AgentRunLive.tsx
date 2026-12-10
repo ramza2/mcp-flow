@@ -70,6 +70,55 @@ function ArgumentPreview({ rows, truncated }: {
   );
 }
 
+const resultFieldLabels: Record<string, string> = {
+  title: '제목', name: '이름', status: '상태', url: '출처 주소',
+  ticket_id: '티켓 번호', priority: '우선순위', count: '건수', total: '전체 건수',
+};
+
+function ToolResultDetails({ rows }: { rows: Record<string, string>[] }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <section aria-label="Tool 조회 결과" className="rounded-lg border border-slate-200 bg-white p-3 space-y-2">
+      <button
+        type="button"
+        className="flex w-full items-center justify-between gap-2 text-sm font-semibold text-slate-800"
+        aria-expanded={expanded}
+        onClick={() => setExpanded(value => !value)}
+      >
+        실제 조회 결과 {expanded ? '접기' : '펼쳐보기'}
+        {expanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+      </button>
+      {expanded && (
+        <>
+          <p className="text-xs text-slate-500">
+            저장된 최종 응답 단계에서 허용된 일부 항목만 표시합니다. 원본 전체 응답이나 AI 답변이 아닙니다.
+          </p>
+          {rows.length === 0 ? (
+            <p className="text-xs text-slate-600">추가로 표시할 수 있는 안전한 상세 항목이 없습니다.</p>
+          ) : (
+            <ol className="space-y-2">
+              {rows.map((row, index) => (
+                <li key={index} className="rounded border border-slate-100 p-2">
+                  <dl className="space-y-1 text-xs">
+                    {Object.entries(row).filter(([key, value]) =>
+                      Object.prototype.hasOwnProperty.call(resultFieldLabels, key) && typeof value === 'string'
+                    ).map(([key, value]) => (
+                      <div key={key} className="grid grid-cols-[minmax(0,1fr)_minmax(0,3fr)] gap-2">
+                        <dt className="text-slate-500">{resultFieldLabels[key]}</dt>
+                        <dd className="break-all whitespace-pre-wrap">{value}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </li>
+              ))}
+            </ol>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
 const previewRiskLabel: Record<string, string> = {
   READ_ONLY: '읽기 전용',
   IDEMPOTENT_WRITE: '변경 작업 (멱등)',
@@ -1079,6 +1128,17 @@ export default function AgentRunLive() {
             {message.text}
           </div>
         ))}
+
+        {request && request.conversation_id === conversationId && execution
+          && chatResult?.agent_request_id === request.id
+          && chatResult.execution_id === execution.id && chatResult.available
+          && ['SUCCEEDED', 'PARTIALLY_SUCCEEDED'].includes(execution.status)
+          && ['SUCCEEDED', 'PARTIALLY_SUCCEEDED'].includes(chatResult.execution_status ?? '') && (
+          <ToolResultDetails
+            key={request.id + ':' + execution.id}
+            rows={chatResult.result_details ?? []}
+          />
+        )}
 
         {request && progress?.request.id === request.id && (
           progress.parameter_build || progress.plan
