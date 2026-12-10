@@ -9,9 +9,11 @@ structured Tool payload is projected for display.
 from __future__ import annotations
 
 import json
+import math
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,6 +29,18 @@ from app.schemas.execution_plan import ExecutionPlanV1
 # Chat display budget — tighter than persistence result_inline_max_bytes.
 CHAT_RESULT_MAX_BYTES = 32_768
 CHAT_RESULT_MAX_DISPLAY_ITEMS = 50
+CHAT_EVIDENCE_MAX_BYTES = 6_144
+# Independent bound for reading/validating stored inline data, not a new
+# Execution persistence limit. Large evidence is projected, never sent raw.
+CHAT_RESULT_MAX_SOURCE_BYTES = 256_000
+_MAX_EVIDENCE_STRING_CHARS = 400
+_BLOCKED_EVIDENCE_KEYS = frozenset({
+    "metadata", "requestmeta", "responsemeta", "requeststate", "inputrequests",
+    "bindings", "bindingssnapshot", "secretid", "credentialsecretid",
+    "requestsnapshot", "policysnapshot", "inputsnapshot", "plansnapshot",
+    "headers", "authheaders", "requestpayload", "responsepayload",
+    "secretref", "secretrefs", "secretreference",
+})
 
 _SUCCESS_STATUSES = frozenset({"SUCCEEDED", "PARTIALLY_SUCCEEDED"})
 _TERMINAL_STATUSES = frozenset(
@@ -152,9 +166,16 @@ def _project_pets(structured: Any) -> list[ChatDisplayItem] | None:
             continue
         if not isinstance(status, str) or not status.strip():
             continue
-        items.append(
-            ChatDisplayItem(name=name.strip()[:200], status=status.strip()[:64])
-        )
+        if any(marker in name or marker in status for marker in (
+            REDACTION_MARKER, "[TRUNCATED]",
+        )):
+            continue
+        item = ChatDisplayItem(name=name.strip()[:200], status=status.strip()[:64])
+        if _utf8_json_size([
+            {"name": row.name, "status": row.status} for row in [*items, item]
+        ]) > CHAT_RESULT_MAX_BYTES:
+            break
+        items.append(item)
     return items or None
 
 
@@ -172,55 +193,183 @@ def _schema_validation_payload(structured: Any) -> Any:
     return structured
 
 
+def _allowed_evidence_key(key: Any) -> bool:
+    if not isinstance(key, str) or not key or len(key) > 80:
+        return False
+    normalized = "".join(ch for ch in key.lower() if ch not in "_- ")
+    return (
+        not key.startswith("_")
+        and REDACTION_MARKER not in key
+        and not _is_sensitive_key(key)
+        and normalized not in _BLOCKED_EVIDENCE_KEYS
+    )
+
+
+def _is_url_field(name: str) -> bool:
+    normalized = "".join(ch for ch in name.lower() if ch not in "_- ")
+    return normalized.endswith(("url", "uri", "href", "link"))
+
+
+def _whole_url(value: str) -> bool:
+    """Do not publish a sliced URL or a URL carrying userinfo/query secrets.
+
+    This is a conservative text projection rule, not a network destination
+    allowlist or proof that the URL is an official source.
+    """
+    try:
+        parts = urlsplit(value)
+        return (
+            parts.scheme in {"http", "https"}
+            and bool(parts.hostname)
+            and parts.username is None
+            and parts.password is None
+            and not parts.query
+            and not parts.fragment
+            and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+            and "\\" not in value
+        )
+    except ValueError:
+        return False
+
+
+@dataclass(slots=True)
+class _EvidenceProjector:
+    truncated: bool = False
+
+    def project(
+        self, value: Any, schema: Any, *, budget: int, depth: int = 0,
+        url_field: bool = False,
+    ) -> Any | None:
+        """Use only declared JSON leaves; account for actual UTF-8 JSON bytes."""
+        if budget <= 0 or depth > 4:
+            self.truncated = True
+            return None
+        if not isinstance(schema, dict):
+            return None
+        declared = schema.get("type")
+        # Common nullable schema form; no arbitrary union/ref expansion.
+        if isinstance(declared, list) and len(declared) == 2 and "null" in declared:
+            declared = next((item for item in declared if item != "null"), None)
+
+        if declared == "object" and isinstance(value, dict):
+            properties = schema.get("properties")
+            if not isinstance(properties, dict):
+                return None
+            fields = [
+                (key, child) for key, child in properties.items()
+                if _allowed_evidence_key(key) and key in value
+            ]
+            # Keep short scalar identifiers, titles and whole links before long
+            # text / nested data. Stable order within each group.
+            def rank(field: tuple[str, Any]) -> int:
+                item = value[field[0]]
+                if isinstance(item, str):
+                    if _is_url_field(field[0]) or item.lower().startswith(
+                        ("https://", "http://"),
+                    ):
+                        return 0
+                    return 1 if len(item) <= 200 else 3
+                return 2 if not isinstance(item, (dict, list)) else 4
+
+            fields.sort(key=rank)
+            if len(fields) > 30:
+                self.truncated = True
+            result: dict[str, Any] = {}
+            for key, child_schema in fields[:30]:
+                remaining = (
+                    budget - _utf8_json_size(result) - _utf8_json_size(key)
+                    - 1 - int(bool(result))
+                )
+                projected = self.project(
+                    value[key], child_schema, budget=remaining, depth=depth + 1,
+                    url_field=_is_url_field(key),
+                )
+                if projected is not None:
+                    result[key] = projected
+            return result or None
+
+        if declared == "array" and isinstance(value, list):
+            item_schema = schema.get("items")
+            if not isinstance(item_schema, dict):
+                return None
+            if len(value) > 20:
+                self.truncated = True
+            items: list[Any] = []
+            for raw in value[:20]:
+                # Project each row within the array budget. Do not add a
+                # partial final row just to fill the remaining byte budget.
+                projected = self.project(
+                    raw, item_schema, budget=budget - 2, depth=depth + 1,
+                    url_field=url_field,
+                )
+                if projected is None:
+                    continue
+                candidate = [*items, projected]
+                if _utf8_json_size(candidate) > budget:
+                    self.truncated = True
+                    break
+                items.append(projected)
+            return items or None
+
+        if declared == "string" and isinstance(value, str):
+            if not value.strip() or any(
+                marker in value for marker in (REDACTION_MARKER, "[TRUNCATED]")
+            ):
+                return None
+            if url_field or value.lstrip().lower().startswith(("https://", "http://")):
+                if not _whole_url(value):
+                    return None
+                if (
+                    len(value) > _MAX_EVIDENCE_STRING_CHARS
+                    or _utf8_json_size(value) > budget
+                ):
+                    self.truncated = True
+                    return None
+                return value
+            upper = min(len(value), _MAX_EVIDENCE_STRING_CHARS)
+            # Bound the serialized string including escaping / multibyte text.
+            lo, hi = 0, upper
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if _utf8_json_size(value[:mid]) <= budget:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            if lo < len(value):
+                self.truncated = True
+            return value[:lo] if lo and value[:lo].strip() else None
+
+        scalar = (
+            (declared == "boolean" and isinstance(value, bool))
+            or (declared == "integer" and type(value) is int)
+            or (
+                declared == "number"
+                and (type(value) is int or (type(value) is float and math.isfinite(value)))
+            )
+        )
+        if scalar:
+            if _utf8_json_size(value) <= budget:
+                return value
+            self.truncated = True
+        return None
+
+
+def _bounded_schema_evidence(value: Any, schema: Any) -> tuple[Any | None, bool]:
+    projector = _EvidenceProjector()
+    evidence = projector.project(value, schema, budget=CHAT_EVIDENCE_MAX_BYTES)
+    # Defense in depth: the composer must never get an oversize projection.
+    if evidence is not None and _utf8_json_size(evidence) > CHAT_EVIDENCE_MAX_BYTES:
+        return None, True
+    return evidence, projector.truncated
+
+
 def _schema_declared_evidence(
     value: Any, schema: Any, *, depth: int = 0,
 ) -> Any | None:
-    """Project only declared, non-secret JSON-schema fields into LLM evidence.
-
-    Never forward unknown properties, raw MCP content, metadata, credentials,
-    bindings, or opaque MCP requestState. Unknown schema forms fail closed.
-    """
-    if not isinstance(schema, dict) or depth > 4:
-        return None
-    declared = schema.get("type")
-    if declared == "object" and isinstance(value, dict):
-        properties = schema.get("properties")
-        if not isinstance(properties, dict):
-            return None
-        result: dict[str, Any] = {}
-        for key, child_schema in list(properties.items())[:30]:
-            if (
-                not isinstance(key, str) or _is_sensitive_key(key)
-                or key.startswith("_") or key not in value
-                or value[key] == REDACTION_MARKER
-            ):
-                continue
-            projected = _schema_declared_evidence(
-                value[key], child_schema, depth=depth + 1,
-            )
-            if projected is not None:
-                result[key[:80]] = projected
-        return result or None
-    if declared == "array" and isinstance(value, list):
-        item_schema = schema.get("items")
-        if not isinstance(item_schema, dict):
-            return None
-        values = [
-            _schema_declared_evidence(item, item_schema, depth=depth + 1)
-            for item in value[:20]
-        ]
-        return [item for item in values if item is not None] or None
-    if declared == "string" and isinstance(value, str):
-        if value in {REDACTION_MARKER, "[TRUNCATED]"}:
-            return None
-        return value[:400] if value.strip() else None
-    if declared == "boolean" and isinstance(value, bool):
-        return value
-    if declared == "integer" and type(value) is int:
-        return value
-    if declared == "number" and type(value) in {int, float}:
-        return value
-    return None
+    """Compatibility helper for callers/tests of the bounded projection."""
+    return _EvidenceProjector().project(
+        value, schema, budget=CHAT_EVIDENCE_MAX_BYTES, depth=depth,
+    )
 
 
 class AgentRunChatResultService:
@@ -293,7 +442,7 @@ class AgentRunChatResultService:
             )
 
         step = await self._response_tool_step(execution)
-        if step is None:
+        if step is None or step.status != "SUCCEEDED":
             return AgentRunChatResult(
                 agent_request_id=request.id,
                 execution_id=execution.id,
@@ -337,23 +486,11 @@ class AgentRunChatResultService:
                 steps=step_statuses,
             )
 
-        # Mask sensitive keys before any further projection / size checks.
-        sanitized = sanitize_audit_value(inline)
-        if not isinstance(sanitized, dict):
-            return AgentRunChatResult(
-                agent_request_id=request.id,
-                execution_id=execution.id,
-                execution_status=execution.status,
-                available=False,
-                unavailable_reason="SANITIZE_FAILED",
-                tool_name=tool_name,
-                display_items=[],
-                summary_text="결과를 안전하게 표시할 수 없습니다.",
-                truncated=False,
-                steps=step_statuses,
-            )
-
-        if _utf8_json_size(sanitized) > CHAT_RESULT_MAX_BYTES:
+        # Validate the persisted response before clipping it. It has already
+        # passed per-invocation secret-echo redaction at the Runner boundary.
+        # Do not run the whole MCP envelope through the audit snapshot budget:
+        # it can replace an otherwise valid large result with a marker object.
+        if _utf8_json_size(inline) > CHAT_RESULT_MAX_SOURCE_BYTES:
             return AgentRunChatResult(
                 agent_request_id=request.id,
                 execution_id=execution.id,
@@ -362,19 +499,19 @@ class AgentRunChatResultService:
                 unavailable_reason="TOO_LARGE",
                 tool_name=tool_name,
                 display_items=[],
-                summary_text=(
-                    "결과가 너무 커서 채팅에 표시하지 않습니다. "
-                    "실행 상세에서 요약을 확인하세요."
-                ),
+                summary_text="저장된 결과가 안전한 조회 한도를 초과합니다.",
                 truncated=True,
                 steps=step_statuses,
             )
 
-        structured = sanitized.get("structured_content")
-        # Never treat free-form Tool content (e.g. Factory "HTTP 200") or raw
-        # JSON dumps as the business result — allowlisted pets projection only.
+        structured = inline.get("structured_content")
         if isinstance(structured, dict) and _is_factory_runtime_wrapper(structured):
-            if structured.get("ok") is not True:
+            http_status = structured.get("http_status")
+            if (
+                structured.get("ok") is not True
+                or type(http_status) is not int
+                or not 200 <= http_status < 300
+            ):
                 return AgentRunChatResult(
                     agent_request_id=request.id,
                     execution_id=execution.id,
@@ -416,12 +553,13 @@ class AgentRunChatResultService:
                     steps=step_statuses,
                 )
 
-        pets = _project_pets(structured)
-        schema_evidence = _schema_declared_evidence(
+        # Preserve the existing allowlisted pets compatibility path. Generic
+        # evidence is independently schema-projected with sensitive keys omitted,
+        # instead of applying audit's all-or-nothing size limit to business data.
+        pets = _project_pets(sanitize_audit_value(structured))
+        schema_evidence, evidence_truncated = _bounded_schema_evidence(
             _schema_validation_payload(structured), output_schema,
         )
-        if schema_evidence is not None and _utf8_json_size(schema_evidence) > 6_144:
-            schema_evidence = None
 
         # Prefer the existing pet display cards. Other MCP Tool payloads are
         # eligible only when their declared output schema was re-validated and
@@ -440,7 +578,7 @@ class AgentRunChatResultService:
                     "실행은 완료됐지만 채팅에 안전하게 표시할 수 있는 "
                     "조회 항목이 없습니다."
                 ),
-                truncated=False,
+                truncated=evidence_truncated,
                 steps=step_statuses,
             )
 
@@ -449,6 +587,8 @@ class AgentRunChatResultService:
             if pets
             else f"{tool_name or '조회'}에서 검증된 구조화 결과를 받았습니다."
         )
+        if evidence_truncated:
+            summary += " 답변에는 제한된 일부 근거만 사용됩니다."
         return AgentRunChatResult(
             agent_request_id=request.id,
             execution_id=execution.id,
@@ -458,7 +598,7 @@ class AgentRunChatResultService:
             tool_name=tool_name,
             display_items=pets or [],
             summary_text=summary,
-            truncated=False,
+            truncated=evidence_truncated,
             steps=step_statuses,
             safe_evidence=schema_evidence,
         )

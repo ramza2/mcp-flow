@@ -22,6 +22,7 @@ from app.models.agent import AgentVersion
 from app.models.conversation import AgentRequest, Conversation, ConversationMessage
 from app.repositories.llm_profile import LLMProfileRepository
 from app.services.agent_run_chat_result import (
+    CHAT_EVIDENCE_MAX_BYTES,
     AgentRunChatResult,
     AgentRunChatResultService,
     _utf8_json_size,
@@ -31,7 +32,7 @@ from app.services.conversation import ConversationService
 logger = logging.getLogger(__name__)
 
 _MAX_ANSWER_CHARS = 1_500
-_MAX_EVIDENCE_BYTES = 6_144
+_MAX_EVIDENCE_BYTES = CHAT_EVIDENCE_MAX_BYTES
 _ANSWER_KIND = "AGENT_RUN_GROUNDED_ANSWER_V1"
 
 _SYSTEM_PROMPT = """You are the final response composer for an MCP-based assistant.
@@ -77,10 +78,13 @@ def _build_messages(*, question: str, result: AgentRunChatResult) -> list[dict[s
     """Use only the validated, bounded projection. No raw Tool or binding data."""
     evidence: Any = result.safe_evidence
     if evidence is None or _utf8_json_size(evidence) > _MAX_EVIDENCE_BYTES:
-        evidence = [
-            {"name": item.name, "status": item.status}
-            for item in result.display_items[:20]
-        ]
+        rows: list[dict[str, str]] = []
+        for item in result.display_items[:20]:
+            row = {"name": item.name, "status": item.status}
+            if _utf8_json_size([*rows, row]) > _MAX_EVIDENCE_BYTES:
+                break
+            rows.append(row)
+        evidence = rows
     user_payload = {
         "question": question[:4_000],
         "evidence": evidence,
