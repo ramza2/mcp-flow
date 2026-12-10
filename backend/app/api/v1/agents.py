@@ -5,9 +5,10 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Header, Query, status
+from fastapi import APIRouter, Depends, Header, Query, status
 
 from app.api.dependencies import CurrentPrincipalDep, DbSessionDep
+from app.auth.principal import CurrentPrincipal
 from app.core.errors import AppError
 from app.schemas.agent import (
     AgentCreate,
@@ -24,8 +25,38 @@ from app.schemas.agent import (
 )
 from app.services.agent import AgentService
 from app.services.agent_version import AgentVersionService
+from app.services.authorization import AuthorizationResolver
 
 router = APIRouter(prefix="/agents", tags=["agents"])
+
+
+async def _require_agent_permission(
+    session: DbSessionDep, principal: CurrentPrincipalDep, permission: str,
+) -> CurrentPrincipal:
+    """Check live RBAC independently of registry visibility and ownership."""
+    if not await AuthorizationResolver(session).has_permission(principal.user_id, permission):
+        raise AppError(
+            code="AUTH_FORBIDDEN",
+            message=f"Required permission: {permission}.",
+            status_code=status.HTTP_403_FORBIDDEN,
+        )
+    return principal
+
+
+async def _require_agent_read(
+    session: DbSessionDep, principal: CurrentPrincipalDep,
+) -> CurrentPrincipal:
+    return await _require_agent_permission(session, principal, "agent.read")
+
+
+async def _require_agent_manage(
+    session: DbSessionDep, principal: CurrentPrincipalDep,
+) -> CurrentPrincipal:
+    return await _require_agent_permission(session, principal, "agent.manage")
+
+
+AgentReadPrincipalDep = Annotated[CurrentPrincipal, Depends(_require_agent_read)]
+AgentManagePrincipalDep = Annotated[CurrentPrincipal, Depends(_require_agent_manage)]
 
 
 def _parse_if_match(if_match: str | None) -> int | None:
@@ -78,7 +109,7 @@ def _has_next(page: int, page_size: int, total: int) -> bool:
 @router.get("", response_model=AgentListResponse)
 async def list_agents(
     session: DbSessionDep,
-    principal: CurrentPrincipalDep,
+    principal: AgentReadPrincipalDep,
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
     status_filter: Annotated[str | None, Query(alias="status")] = None,
@@ -106,7 +137,7 @@ async def list_agents(
 @router.post("", response_model=AgentResponse, status_code=status.HTTP_201_CREATED)
 async def create_agent(
     session: DbSessionDep,
-    principal: CurrentPrincipalDep,
+    principal: AgentManagePrincipalDep,
     body: AgentCreate,
 ) -> AgentResponse:
     # owner_id is always the authenticated principal; never accepted from the client.
@@ -117,7 +148,7 @@ async def create_agent(
 @router.get("/{agent_id}", response_model=AgentResponse)
 async def get_agent(
     session: DbSessionDep,
-    principal: CurrentPrincipalDep,
+    principal: AgentReadPrincipalDep,
     agent_id: uuid.UUID,
 ) -> AgentResponse:
     agent = await AgentService(session).get(agent_id, viewer_id=principal.user_id)
@@ -127,7 +158,7 @@ async def get_agent(
 @router.patch("/{agent_id}", response_model=AgentResponse)
 async def patch_agent(
     session: DbSessionDep,
-    principal: CurrentPrincipalDep,
+    principal: AgentManagePrincipalDep,
     agent_id: uuid.UUID,
     body: AgentUpdate,
     if_match: Annotated[str | None, Header(alias="If-Match")] = None,
@@ -148,7 +179,7 @@ async def patch_agent(
 @router.delete("/{agent_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_agent(
     session: DbSessionDep,
-    principal: CurrentPrincipalDep,
+    principal: AgentManagePrincipalDep,
     agent_id: uuid.UUID,
 ) -> None:
     """Soft-delete own DRAFT Agent with no publish history (docs/06 §10)."""
@@ -159,7 +190,7 @@ async def delete_agent(
 @router.get("/{agent_id}/versions", response_model=AgentVersionListResponse)
 async def list_versions(
     session: DbSessionDep,
-    principal: CurrentPrincipalDep,
+    principal: AgentReadPrincipalDep,
     agent_id: uuid.UUID,
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
@@ -185,7 +216,7 @@ async def list_versions(
 )
 async def create_version(
     session: DbSessionDep,
-    principal: CurrentPrincipalDep,
+    principal: AgentManagePrincipalDep,
     agent_id: uuid.UUID,
     body: AgentVersionCreate,
 ) -> AgentVersionResponse:
@@ -200,7 +231,7 @@ async def create_version(
 )
 async def get_version(
     session: DbSessionDep,
-    principal: CurrentPrincipalDep,
+    principal: AgentReadPrincipalDep,
     agent_id: uuid.UUID,
     version_id: uuid.UUID,
 ) -> AgentVersionResponse:
@@ -215,7 +246,7 @@ async def get_version(
 )
 async def validate_version(
     session: DbSessionDep,
-    principal: CurrentPrincipalDep,
+    principal: AgentManagePrincipalDep,
     agent_id: uuid.UUID,
     version_id: uuid.UUID,
 ) -> AgentVersionValidationResponse:
@@ -230,7 +261,7 @@ async def validate_version(
 )
 async def publish_version(
     session: DbSessionDep,
-    principal: CurrentPrincipalDep,
+    principal: AgentManagePrincipalDep,
     agent_id: uuid.UUID,
     version_id: uuid.UUID,
 ) -> AgentVersionResponse:
@@ -245,7 +276,7 @@ async def publish_version(
 )
 async def deprecate_version(
     session: DbSessionDep,
-    principal: CurrentPrincipalDep,
+    principal: AgentManagePrincipalDep,
     agent_id: uuid.UUID,
     version_id: uuid.UUID,
 ) -> AgentVersionResponse:
@@ -260,7 +291,7 @@ async def deprecate_version(
 )
 async def list_tool_grants(
     session: DbSessionDep,
-    principal: CurrentPrincipalDep,
+    principal: AgentReadPrincipalDep,
     agent_id: uuid.UUID,
     version_id: uuid.UUID,
 ) -> AgentToolGrantListResponse:
@@ -277,7 +308,7 @@ async def list_tool_grants(
 )
 async def put_tool_grants(
     session: DbSessionDep,
-    principal: CurrentPrincipalDep,
+    principal: AgentManagePrincipalDep,
     agent_id: uuid.UUID,
     version_id: uuid.UUID,
     body: AgentToolGrantPut,

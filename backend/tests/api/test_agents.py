@@ -14,9 +14,41 @@ API = "/api/v1/agents"
 PROFILES_API = "/api/v1/model-profiles/llm"
 
 
+async def _set_agent_permissions(client, db_session_factory, codes):
+    """Seed only this test's explicit registry permissions; preserve other roles."""
+    from app.repositories.role import (
+        PermissionRepository,
+        RolePermissionRepository,
+        RoleRepository,
+        UserRoleRepository,
+    )
+
+    user_id = uuid.UUID(await _session_user_id(client))
+    async with db_session_factory() as session:
+        roles = RoleRepository(session)
+        code = f"agent-test-{user_id.hex}"
+        role = await roles.get_by_code(code)
+        if role is None:
+            role = await roles.create(code=code, name="Agent registry test role")
+        permission_ids = []
+        for permission_code in codes:
+            permission = await PermissionRepository(session).get_by_code(permission_code)
+            assert permission is not None
+            permission_ids.append(permission.id)
+        await RolePermissionRepository(session).replace_all(role.id, permission_ids)
+        membership = UserRoleRepository(session)
+        role_ids = await membership.list_role_ids(user_id)
+        if role.id not in role_ids:
+            await membership.replace_all(user_id, [*role_ids, role.id])
+        await session.commit()
+
+
 @pytest.fixture
-async def db_client(authenticated_db_client):
-    """Protected API tests use a real Session + CSRF (no auth bypass)."""
+async def db_client(authenticated_db_client, db_session_factory):
+    """Real Session + CSRF + explicit Agent RBAC (no auth bypass)."""
+    await _set_agent_permissions(
+        authenticated_db_client, db_session_factory, ["agent.read", "agent.manage"],
+    )
     return authenticated_db_client
 
 
@@ -834,3 +866,87 @@ async def test_agent_delete_hides_other_owners_private_and_keeps_eval_agents(
         assert still is not None
         assert still.deleted_at is None
         assert still.owner_id == other_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("codes", [[], ["agent.read"], ["agent.manage"]])
+async def test_agent_registry_permission_matrix(
+    db_client: AsyncClient, db_session_factory, codes: list[str],
+) -> None:
+    """After live permission changes, every registry route enforces its own code."""
+    agent = await _create_agent(db_client)
+    agent_id = agent["id"]
+    profile = await _create_llm_profile(db_client, db_session_factory)
+    created = await db_client.post(
+        f"{API}/{agent_id}/versions",
+        json=_version_body(llm_profile_id=profile["id"]),
+    )
+    assert created.status_code == 201, created.text
+    version_id = created.json()["id"]
+    detail = f"{API}/{agent_id}"
+    version = f"{detail}/versions/{version_id}"
+    await _set_agent_permissions(db_client, db_session_factory, codes)
+
+    for path in (API, detail, f"{detail}/versions", version, f"{version}/tool-grants"):
+        response = await db_client.get(path)
+        if "agent.read" in codes:
+            assert response.status_code == 200, response.text
+        else:
+            assert response.status_code == 403, response.text
+            assert response.json()["error"]["code"] == "AUTH_FORBIDDEN"
+
+    if "agent.manage" not in codes:
+        requests = [
+            ("POST", API, {"name": "Denied", "visibility": "PRIVATE"}),
+            ("PATCH", detail, {"name": "Denied", "lock_version": agent["lock_version"]}),
+            ("DELETE", detail, None),
+            ("POST", f"{detail}/versions", _version_body(llm_profile_id=profile["id"])),
+            ("POST", f"{version}/validate", None),
+            ("POST", f"{version}/publish", None),
+            ("POST", f"{version}/deprecate", None),
+            ("PUT", f"{version}/tool-grants", {"items": []}),
+        ]
+        for method, path, body in requests:
+            kwargs = {"json": body} if body is not None else {}
+            response = await db_client.request(method, path, **kwargs)
+            assert response.status_code == 403, (method, path, response.text)
+            assert response.json()["error"]["code"] == "AUTH_FORBIDDEN"
+
+        # Restore read permission only; verify denied mutations had no effect.
+        await _set_agent_permissions(db_client, db_session_factory, ["agent.read"])
+        after = await db_client.get(detail)
+        assert after.status_code == 200
+        assert after.json()["name"] == agent["name"]
+        assert after.json()["lock_version"] == agent["lock_version"]
+        versions = await db_client.get(f"{detail}/versions")
+        assert versions.json()["total"] == 1
+        assert versions.json()["items"][0]["status"] == "DRAFT"
+        assert versions.json()["items"][0]["validation_status"] == created.json()[
+            "validation_status"
+        ]
+    else:
+        # Manage alone permits writes, but does not implicitly grant registry read.
+        changed = await db_client.patch(
+            detail, json={"name": "Allowed", "lock_version": agent["lock_version"]},
+        )
+        assert changed.status_code == 200, changed.text
+        assert changed.json()["name"] == "Allowed"
+        new_agent = await _create_agent(db_client, name="Manage only")
+        assert (await db_client.delete(f"{API}/{new_agent['id']}")).status_code == 204
+
+
+@pytest.mark.asyncio
+async def test_agent_registry_admin_role_is_not_an_implicit_permission(
+    admin_db_client: AsyncClient, db_session_factory,
+) -> None:
+    # ADMIN governs system administration, not an implicit Agent permission.
+    denied = await admin_db_client.get(API)
+    assert denied.status_code == 403
+    assert denied.json()["error"]["code"] == "AUTH_FORBIDDEN"
+    denied_create = await admin_db_client.post(API, json={"name": "Denied"})
+    assert denied_create.status_code == 403
+    await _set_agent_permissions(
+        admin_db_client, db_session_factory, ["agent.read", "agent.manage"],
+    )
+    agent = await _create_agent(admin_db_client, name="Explicit ADMIN agent")
+    assert (await admin_db_client.get(f"{API}/{agent['id']}")).status_code == 200
