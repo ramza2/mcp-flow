@@ -844,19 +844,34 @@ async def test_unmapped_optional_text_waits_and_accepts_only_nonblank_confirmati
     assert clarification.question_schema["properties"]["query"]["pattern"] == r"\S"
     request = await AgentRequestRepository(db_session).get(rid)
     assert request is not None
+    # Rejected submissions roll back the session and expire ORM instances.
+    # Keep scalar identities before the first submission, then reload via await.
+    clarification_id = clarification.id
+    requester_id = request.requester_id
     service = ClarificationResponseService(db_session)
     for value in ("", "   ", None, 42):
-        with pytest.raises(AppError):
+        with pytest.raises(AppError) as exc:
             await service.submit_response(
                 agent_request_id=rid,
-                clarification_id=clarification.id,
-                requester_id=request.requester_id,
+                clarification_id=clarification_id,
+                requester_id=requester_id,
                 body=ClarificationResponseSubmit(response_payload={"query": value}),
             )
+        assert exc.value.code == "VALIDATION_ERROR"
+        pending = await ClarificationRequestRepository(
+            db_session
+        ).get_open_for_agent_request(rid)
+        assert pending is not None
+        assert pending.id == clarification_id
+        waiting = await AgentRequestRepository(db_session).get(rid)
+        assert waiting is not None
+        assert waiting.status == AgentRequestStatus.WAITING_INPUT.value
+        assert waiting.missing_fields == ["query"]
+
     resumed = await service.submit_response(
         agent_request_id=rid,
-        clarification_id=clarification.id,
-        requester_id=request.requester_id,
+        clarification_id=clarification_id,
+        requester_id=requester_id,
         body=ClarificationResponseSubmit(response_payload={"query": topic}),
     )
     assert resumed.agent_request_status == AgentRequestStatus.RETRIEVING
