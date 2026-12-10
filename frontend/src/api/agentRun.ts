@@ -179,6 +179,8 @@ export interface AgentRunChatResultDto {
   summary_text: string | null;
   truncated: boolean;
   steps?: AgentRunChatStepDto[];
+  /** Display-only, allowlisted response rows; not original MCP payload. */
+  result_details?: Record<string, string>[];
 }
 
 export interface AgentRunComposedAnswerDto {
