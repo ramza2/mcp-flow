@@ -44,6 +44,7 @@ import {
   validateAgentVersion,
 } from '@/api/agents';
 import { listLLMProfiles } from '@/api/modelProfiles';
+import { ApiError } from '@/api/client';
 import { listMCPServers, listMCPTools } from '@/api/mcp';
 
 const llmProfile = {
@@ -141,7 +142,7 @@ function fillNewAgentForm(name: string, instructions: string) {
 
 describe('AgentEdit persist / validate safety', () => {
   beforeEach(async () => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     await mockCatalog();
   });
 
@@ -332,5 +333,116 @@ describe('AgentEdit persist / validate safety', () => {
     });
     expect(router.state.location.pathname).toBe('/agents/new/versions/new/edit');
     expect(screen.getByText(/새 에이전트 · 초안/)).toBeInTheDocument();
+  });
+});
+
+
+describe('AgentEdit duplicate version guards', () => {
+  beforeEach(async () => {
+    vi.resetAllMocks();
+    await mockCatalog();
+  });
+
+  it('blocks overlapping save and publish actions and sends the latest-version guard', async () => {
+    let release!: (value: typeof savedAgent) => void;
+    vi.mocked(createAgent).mockImplementation(() => new Promise(resolve => { release = resolve; }));
+    vi.mocked(createAgentVersion).mockResolvedValue({
+      ...savedVersion, system_instruction: 'plan safely', change_summary: null,
+    });
+    vi.mocked(putAgentToolGrants).mockResolvedValue({ items: [] });
+
+    renderWithRouter(<AgentEdit />, {
+      path: '/agents/:agentId/versions/:versionId/edit',
+      route: '/agents/new/versions/new/edit',
+    });
+    await waitFor(() => expect(screen.getByText(/새 에이전트 · 초안/)).toBeInTheDocument());
+    fillNewAgentForm('Saved Agent', 'plan safely');
+    fireEvent.click(screen.getAllByRole('button', { name: '초안 저장' })[0]);
+    await waitFor(() => expect(createAgent).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole('button', { name: '게시·활성화' })).toBeDisabled();
+    for (const button of screen.getAllByRole('button', { name: '초안 저장' })) {
+      expect(button).toBeDisabled();
+      fireEvent.click(button);
+    }
+    fireEvent.click(screen.getByRole('button', { name: '게시·활성화' }));
+    release(savedAgent);
+    await waitFor(() => expect(putAgentToolGrants).toHaveBeenCalledTimes(1));
+    expect(createAgent).toHaveBeenCalledTimes(1);
+    expect(createAgentVersion).toHaveBeenCalledTimes(1);
+    expect(createAgentVersion).toHaveBeenCalledWith('agt-saved', expect.objectContaining({
+      expected_latest_version_no: 0,
+    }));
+  });
+
+  it('does not write an unchanged saved draft', async () => {
+    vi.mocked(getAgent).mockResolvedValue(savedAgent);
+    vi.mocked(listAgentVersions).mockResolvedValue({
+      items: [savedVersion], page: 1, page_size: 50, total: 1, has_next: false,
+    });
+    vi.mocked(getAgentVersion).mockResolvedValue(savedVersion);
+    vi.mocked(listAgentToolGrants).mockResolvedValue({ items: [] });
+    renderWithRouter(<AgentEdit />, {
+      path: '/agents/:agentId/versions/:versionId/edit',
+      route: '/agents/agt-saved/versions/ver-1/edit',
+    });
+    await waitFor(() => expect(screen.getByDisplayValue('plan safely')).toBeInTheDocument());
+    fireEvent.click(screen.getAllByRole('button', { name: '초안 저장' })[0]);
+    await waitFor(() => expect(screen.getAllByRole('button', { name: '초안 저장' })[0]).toBeEnabled());
+    expect(updateAgent).not.toHaveBeenCalled();
+    expect(createAgentVersion).not.toHaveBeenCalled();
+    expect(putAgentToolGrants).not.toHaveBeenCalled();
+  });
+
+  it('does not automatically retry a stale version creation', async () => {
+    vi.mocked(getAgent).mockResolvedValue(savedAgent);
+    vi.mocked(updateAgent).mockResolvedValue({ ...savedAgent, lock_version: 2 });
+    vi.mocked(listAgentVersions).mockResolvedValue({
+      items: [savedVersion], page: 1, page_size: 50, total: 1, has_next: false,
+    });
+    vi.mocked(getAgentVersion).mockResolvedValue(savedVersion);
+    vi.mocked(listAgentToolGrants).mockResolvedValue({ items: [] });
+    vi.mocked(createAgentVersion).mockRejectedValue(new ApiError({
+      status: 409, code: 'RESOURCE_VERSION_CONFLICT', message: 'stale',
+    }));
+    renderWithRouter(<AgentEdit />, {
+      path: '/agents/:agentId/versions/:versionId/edit',
+      route: '/agents/agt-saved/versions/ver-1/edit',
+    });
+    await waitFor(() => expect(screen.getByDisplayValue('plan safely')).toBeInTheDocument());
+    fireEvent.change(screen.getByDisplayValue('plan safely'), {
+      target: { value: 'updated instructions' },
+    });
+    fireEvent.click(screen.getAllByRole('button', { name: '초안 저장' })[0]);
+    await waitFor(() => expect(screen.getByText(/최신 에이전트와 버전 목록/)).toBeInTheDocument());
+    expect(createAgentVersion).toHaveBeenCalledTimes(1);
+    expect(createAgentVersion).toHaveBeenCalledWith('agt-saved', expect.objectContaining({
+      expected_latest_version_no: 1, source_version_id: 'ver-1',
+    }));
+    expect(putAgentToolGrants).not.toHaveBeenCalled();
+    expect(listAgentVersions).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries a failed grant write on the known created version', async () => {
+    vi.mocked(createAgent).mockResolvedValue(savedAgent);
+    vi.mocked(updateAgent).mockResolvedValue({ ...savedAgent, lock_version: 2 });
+    vi.mocked(createAgentVersion).mockResolvedValue({
+      ...savedVersion, system_instruction: 'plan safely', change_summary: null,
+    });
+    vi.mocked(putAgentToolGrants)
+      .mockRejectedValueOnce(new Error('grant write failed'))
+      .mockResolvedValueOnce({ items: [] });
+    renderWithRouter(<AgentEdit />, {
+      path: '/agents/:agentId/versions/:versionId/edit',
+      route: '/agents/new/versions/new/edit',
+    });
+    await waitFor(() => expect(screen.getByText(/새 에이전트 · 초안/)).toBeInTheDocument());
+    fillNewAgentForm('Saved Agent', 'plan safely');
+    fireEvent.click(screen.getAllByRole('button', { name: '초안 저장' })[0]);
+    await waitFor(() => expect(screen.getByText(/grant write failed/)).toBeInTheDocument());
+    fireEvent.click(screen.getAllByRole('button', { name: '초안 저장' })[0]);
+    await waitFor(() => expect(putAgentToolGrants).toHaveBeenCalledTimes(2));
+    expect(createAgent).toHaveBeenCalledTimes(1);
+    expect(createAgentVersion).toHaveBeenCalledTimes(1);
+    expect(putAgentToolGrants).toHaveBeenLastCalledWith('agt-saved', 'ver-1', { items: [] });
   });
 });

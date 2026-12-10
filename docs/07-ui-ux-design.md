@@ -68,6 +68,8 @@ MCPFlow
 
 Permission이 없는 메뉴는 숨기되 직접 URL/API 접근은 Backend가 최종 차단한다.
 
+MCP-UX-07A: Agent 편집에서 저장·검증·게시·삭제 동작은 화면 단위로 중복 실행을 막는다. 변경 없는 저장된 초안은 재사용하고, 신규 버전 생성에는 조회한 최신 version_no를 `expected_latest_version_no`로 전달한다. 충돌 시 서버가 409로 거절하므로 최신 목록 확인 후 명시적으로 재시도한다. 버전 생성 성공 뒤 Tool Grant 저장 실패 시 알려진 같은 초안 ID로 재시도한다. 게시된 버전은 수정하지 않고 기존 명시적 새 버전 흐름을 유지한다.
+
 ---
 
 ## 4. Screen ID 및 Route

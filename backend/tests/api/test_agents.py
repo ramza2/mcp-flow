@@ -950,3 +950,31 @@ async def test_agent_registry_admin_role_is_not_an_implicit_permission(
     )
     agent = await _create_agent(admin_db_client, name="Explicit ADMIN agent")
     assert (await admin_db_client.get(f"{API}/{agent['id']}")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_version_create_expected_latest_prevents_duplicate_and_allows_explicit_next(
+    db_client: AsyncClient,
+) -> None:
+    agent = await _create_agent(db_client)
+    path = f"{API}/{agent['id']}/versions"
+    body = _version_body(expected_latest_version_no=0)
+    first = await db_client.post(path, json=body)
+    assert first.status_code == 201, first.text
+    assert first.json()["version_no"] == 1
+    duplicate = await db_client.post(path, json=body)
+    assert duplicate.status_code == 409, duplicate.text
+    assert duplicate.json()["error"]["code"] == "RESOURCE_VERSION_CONFLICT"
+    listing = await db_client.get(path)
+    assert listing.json()["total"] == 1
+    assert listing.json()["items"][0]["id"] == first.json()["id"]
+
+    # A deliberate next version remains possible, even with identical content.
+    second = await db_client.post(path, json={**body, "expected_latest_version_no": 1})
+    assert second.status_code == 201, second.text
+    assert second.json()["version_no"] == 2
+    assert second.json()["id"] != first.json()["id"]
+    for invalid in (-1, True, "2"):
+        bad = await db_client.post(path, json={**body, "expected_latest_version_no": invalid})
+        assert bad.status_code == 422, bad.text
+    assert (await db_client.get(path)).json()["total"] == 2
