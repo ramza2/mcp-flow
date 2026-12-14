@@ -139,9 +139,17 @@ localized display label.
 - A person's name, place name or text content belongs in entity.value, never
   inside entity.name. Use a reusable name like location for place references,
   not an invented name derived from the specific place.
-- For explicitly supplied names and text, retain the user's original spelling
-  and script in entity.value rather than translating or transliterating them.
-  Mark USER_EXPLICIT only when the user actually supplied the value.
+- For every USER_EXPLICIT string entity, copy an exact contiguous span from
+  the current user's request into entity.value; retain the user's original spelling,
+  script, case and spaces. Never translate, paraphrase, normalize, expand abbreviations
+  or combine separated spans into one supposedly explicit value.
+  English semantic keys, intent and capabilities do not require English values.
+- For document searches, extract literal search terms including the subject,
+  product/version and requested topic. Example: "제품 A의 설치 방법을 검색해 줘"
+  -> product="제품 A", topic="설치 방법"; not topic="installation method".
+  Do not invent a value if there is no corresponding literal span.
+- Keep typed non-string values and non-USER_EXPLICIT provenance governed by
+  the existing schema and provenance contract.
 
 Entity completeness:
 - Extract explicitly stated request information as USER_EXPLICIT entities.
