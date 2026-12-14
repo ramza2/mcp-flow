@@ -6,7 +6,9 @@ import json
 import uuid
 
 from app.services.agent_run_answer_composer import (
+    _answer_validation,
     _build_messages,
+    _evidence_contains_wsl_exe,
     _fallback_text,
     _validated_answer,
     _with_references,
@@ -214,7 +216,10 @@ def test_reference_fallback_retains_safe_links_and_bounds_final_answer() -> None
     assert "자연어 답변을 생성하지 못했습니다" in fallback
     assert "설치 안내" in fallback
     assert "https://learn.microsoft.com/a" in fallback
-    assert _with_references("가" * 1_500, result) is None
+    full = _with_references("가" * 1_500, result)
+    assert full is not None and 1_500 < len(full) <= 2_400
+    assert "https://learn.microsoft.com/a" in full
+    assert _with_references("가" * 1_501, result) is None
     oversized = replace(result, safe_evidence={
         "url": "https://learn.microsoft.com/a",
         "content": "한" * 10_000,
@@ -228,7 +233,7 @@ def test_reference_section_never_slices_a_url() -> None:
     urls = ["https://example.org/" + ch * 370 for ch in "abc"]
     result = replace(_result(evidence=[{"url": url} for url in urls]), truncated=True)
     answer = _with_references("조회 결과입니다.", result)
-    assert answer is not None and len(answer) <= 1_500
+    assert answer is not None and len(answer) <= 2_400
     found = [line.removeprefix("- ") for line in answer.splitlines() if "https://" in line]
     assert 0 < len(found) < len(urls)
     assert found == urls[:len(found)]
@@ -257,3 +262,180 @@ def test_cache_does_not_reuse_pre_reference_policy_answers() -> None:
     assert asyncio.run(composer._cached(execution_id)) is None
     query.scalars.return_value.all.return_value = [old, current]
     assert asyncio.run(composer._cached(execution_id)) is current
+
+
+def test_model_view_omits_urls_but_server_preserves_references() -> None:
+    result = _result(evidence={"results": [
+        {"title": "WSL 설치", "contentUrl": "https://learn.microsoft.com/a",
+         "content": "Run wsl.exe to open WSL."},
+        {"title": "설정", "url": "https://learn.microsoft.com/b", "snippet": "설정 안내"},
+    ]})
+    payload = json.loads(_build_messages(question="설치법과 URL 알려줘", result=result)[1]["content"])
+    assert payload["evidence"] == {"results": [
+        {"title": "WSL 설치", "content": "Run wsl.exe to open WSL."},
+        {"title": "설정", "snippet": "설정 안내"},
+    ]}
+    assert _evidence_contains_wsl_exe(payload["evidence"])
+    assert not _evidence_contains_wsl_exe({"content": "https://wsl.exe/path"})
+    body, reason = _answer_validation(
+        {"answer": "명령: `wsl.exe` 를 실행합니다."},
+        allow_wsl_exe=True,
+    )
+    assert reason is None and body is not None
+    answer = _with_references(body, result)
+    assert answer is not None
+    assert "https://learn.microsoft.com/a" in answer
+    assert "https://learn.microsoft.com/b" in answer
+
+
+def test_wsl_exception_is_narrow_and_does_not_allow_model_links() -> None:
+    token = "`wsl.exe`"
+    assert _answer_validation({"answer": token})[1] == "MODEL_ANSWER_LINK_REJECTED"
+    assert _answer_validation({"answer": token}, allow_wsl_exe=True)[1] is None
+    for answer in (
+        "wsl.exe",
+        "https://" + token,
+        token + "/path",
+        "www." + token,
+        "host." + token,
+        "host．" + token,
+        token + "／path",
+        token + ".example.org",
+        "[" + token + "](/fake)",
+        token + " https://example.org",
+        "`ｗｓｌ．ｅｘｅ`",
+        "`setup.exe`",
+    ):
+        assert _answer_validation(
+            {"answer": answer}, allow_wsl_exe=True,
+        )[1] == "MODEL_ANSWER_LINK_REJECTED"
+
+
+def test_validation_failure_codes_are_distinct_and_content_free() -> None:
+    cases = (
+        ({"answer": "text", "extra": "private"}, "MODEL_RESPONSE_SHAPE_INVALID"),
+        ({"answer": " "}, "MODEL_ANSWER_EMPTY"),
+        ({"answer": "가" * 1_501}, "MODEL_ANSWER_TOO_LONG"),
+        ({"answer": "[REDACTED]"}, "MODEL_ANSWER_REDACTED"),
+        ({"answer": "text\u200b"}, "MODEL_ANSWER_CONTROL_CHARACTER"),
+        ({"answer": "https://example.org"}, "MODEL_ANSWER_LINK_REJECTED"),
+    )
+    for payload, code in cases:
+        assert _answer_validation(payload) == (None, code)
+
+
+def test_large_body_and_source_section_have_independent_limits() -> None:
+    from dataclasses import replace
+
+    urls = ["https://example.org/" + ch * 300 for ch in "abc"]
+    result = replace(
+        _result(evidence=[{"url": url} for url in urls]),
+        truncated=True,
+    )
+    body = "한" * 1_500
+    assert _validated_answer({"answer": body}) == body
+    combined = _with_references(body, result)
+    assert combined is not None and 1_500 < len(combined) <= 2_400
+    assert combined.startswith(body + "\n\n")
+    assert "일부 조회 근거" in combined
+    assert urls[0] in combined and urls[1] in combined and urls[2] not in combined
+    assert _with_references(body + "한", result) is None
+
+
+def test_composer_fallback_reports_validation_reason_without_retry(monkeypatch, caplog) -> None:
+    import asyncio
+    import logging
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.services.agent_run_answer_composer import AgentRunAnswerComposer
+    from app.services.agent_run_chat_result import AgentRunChatResultService
+
+    result = _result(evidence={"title": "WSL 설치", "url": "https://learn.microsoft.com/a"})
+    monkeypatch.setattr(AgentRunChatResultService, "get_for_owner", AsyncMock(
+        return_value=result,
+    ))
+    profile = SimpleNamespace(
+        provider="OPENAI_COMPATIBLE", model="test", base_url="https://llm.test/v1",
+        credential_secret_id=None, request_timeout_ms=60_000,
+    )
+    monkeypatch.setattr(
+        "app.services.agent_run_answer_composer.LLMProfileRepository.get",
+        AsyncMock(return_value=profile),
+    )
+    request = SimpleNamespace(agent_version_id=uuid.uuid4(), raw_request_text="WSL 설치")
+    version = SimpleNamespace(llm_profile_id=uuid.uuid4())
+    session = SimpleNamespace(
+        get=AsyncMock(side_effect=[request, version]), commit=AsyncMock(),
+    )
+    provider = SimpleNamespace(generate_json=AsyncMock(
+        return_value={"answer": "https://example.org/PRIVATE_MODEL_VALUE"},
+    ))
+    composer = AgentRunAnswerComposer(session=session, model_provider=provider)
+    monkeypatch.setattr(composer, "_cached", AsyncMock(return_value=None))
+    with caplog.at_level(logging.INFO):
+        response = asyncio.run(composer.compose_for_owner(
+            agent_request_id=result.agent_request_id, requester_id=uuid.uuid4(),
+        ))
+    assert not response.generated and not response.from_cache
+    assert response.fallback_reason == "MODEL_ANSWER_LINK_REJECTED"
+    assert provider.generate_json.await_count == 1
+    assert provider.generate_json.call_args.kwargs["parameters"]["max_tokens"] == 1_024
+    assert "MODEL_ANSWER_LINK_REJECTED" in caplog.text
+    assert "PRIVATE_MODEL_VALUE" not in caplog.text
+    assert "PRIVATE_MODEL_VALUE" not in response.answer_text
+
+
+def test_composer_persists_valid_body_with_server_sources(monkeypatch) -> None:
+    import asyncio
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.services.agent_run_answer_composer import AgentRunAnswerComposer
+    from app.services.agent_run_chat_result import AgentRunChatResultService
+    from app.services.conversation import ConversationService
+
+    result = replace(
+        _result(evidence={"content": "Run wsl.exe", "url": "https://learn.microsoft.com/a"}),
+        display_items=[],
+    )
+    monkeypatch.setattr(AgentRunChatResultService, "get_for_owner", AsyncMock(
+        return_value=result,
+    ))
+    profile = SimpleNamespace(
+        provider="OPENAI_COMPATIBLE", model="test", base_url="https://llm.test/v1",
+        credential_secret_id=None, request_timeout_ms=60_000,
+    )
+    monkeypatch.setattr(
+        "app.services.agent_run_answer_composer.LLMProfileRepository.get",
+        AsyncMock(return_value=profile),
+    )
+    request = SimpleNamespace(
+        agent_version_id=uuid.uuid4(), conversation_id=uuid.uuid4(),
+        raw_request_text="WSL 설치",
+    )
+    version = SimpleNamespace(llm_profile_id=uuid.uuid4())
+    session = SimpleNamespace(
+        get=AsyncMock(side_effect=[request, version]), commit=AsyncMock(),
+        execute=AsyncMock(),
+    )
+    provider = SimpleNamespace(generate_json=AsyncMock(
+        return_value={"answer": "명령: `wsl.exe` 를 실행합니다."},
+    ))
+    append = AsyncMock()
+    monkeypatch.setattr(ConversationService, "append_message", append)
+    composer = AgentRunAnswerComposer(session=session, model_provider=provider)
+    monkeypatch.setattr(composer, "_cached", AsyncMock(return_value=None))
+    owner = uuid.uuid4()
+    response = asyncio.run(composer.compose_for_owner(
+        agent_request_id=result.agent_request_id, requester_id=owner,
+    ))
+    assert response.generated and not response.from_cache
+    assert response.fallback_reason is None
+    assert "https://learn.microsoft.com/a" in response.answer_text
+    assert provider.generate_json.await_count == 1
+    assert append.await_count == 1
+    assert append.call_args.kwargs["owner_id"] == owner
+    assert append.call_args.kwargs["execution_id"] == result.execution_id
+    assert append.call_args.kwargs["content_text"] == response.answer_text
