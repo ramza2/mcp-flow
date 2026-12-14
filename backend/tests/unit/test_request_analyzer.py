@@ -1050,3 +1050,30 @@ async def test_analyzer_still_rejects_malformed_clarification_list(
     row = await AgentRequestRepository(db_session).get(request_id)
     assert row is not None
     assert row.status == AgentRequestStatus.FAILED.value
+
+
+@pytest.mark.asyncio
+async def test_analyzer_prompt_preserves_original_document_search_spans(
+    db_session: AsyncSession,
+) -> None:
+    raw = "Microsoft 공식 문서에서 제품 A의 설치 방법을 검색해 줘."
+    request_id, _, _ = await _seed_received(db_session, raw_text=raw)
+    entities = [
+        {"name": "product", "value": "제품 A", "source": "USER_EXPLICIT"},
+        {"name": "topic", "value": "설치 방법", "source": "USER_EXPLICIT"},
+    ]
+    provider = _MockProvider(_structured(request_text=raw, extra={
+        "intent": "search official documentation",
+        "required_capabilities": ["document.search"],
+        "entities": entities,
+    }))
+    result = await RequestAnalyzerService(
+        db_session, model_provider=provider,  # type: ignore[arg-type]
+    ).analyze(agent_request_id=request_id)
+    assert provider.calls == 1
+    contract = provider.messages[0][0]["content"]
+    assert "exact contiguous span" in contract
+    assert "Never translate, paraphrase" in contract
+    assert "English semantic keys" in contract
+    assert all(entity.value in raw for entity in result.entities)
+    assert [entity.model_dump(mode="json") for entity in result.entities] == entities

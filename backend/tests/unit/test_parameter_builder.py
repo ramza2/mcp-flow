@@ -1079,3 +1079,143 @@ async def test_docs_query_recovery_in_builder(
     else:
         assert outcome.agent_request_status == AgentRequestStatus.WAITING_INPUT
         assert outcome.missing_fields == ["query"]
+
+
+# REL-02C-R1: the actual analyzer response used English paraphrases of
+# Korean source text. Keep the strict entity path and test live guarded recovery.
+_REL02C_REQUEST = (
+    "Microsoft 공식 문서에서 Windows 11의 WSL2 설치 방법을 검색하고 "
+    "주요 설치 절차와 참고 문서 주소를 알려줘."
+)
+_REL02C_ENTITIES = [
+    {"name": "os_version", "value": "Windows 11", "source": "USER_EXPLICIT"},
+    {"name": "feature", "value": "WSL2 installation method", "source": "USER_EXPLICIT"},
+    {"name": "documentation_type", "value": "official Microsoft documentation",
+     "source": "USER_EXPLICIT"},
+]
+_REL02C_SCHEMA = {
+    "type": "object",
+    "properties": {"query": {
+        "type": "string", "default": None, "description": "Search query",
+    }},
+}
+
+
+def test_rel02c_paraphrased_entities_recover_only_literal_search_clause() -> None:
+    structured = StructuredRequestV1.model_validate(_structured_dict(
+        request_text=_REL02C_REQUEST, entities=_REL02C_ENTITIES,
+    ))
+    assert _compose_docs_search_query(
+        structured=structured, raw_request_text=_REL02C_REQUEST,
+        input_schema=_REL02C_SCHEMA,
+    ) is None
+    query = _compose_docs_search_query(
+        structured=structured, raw_request_text=_REL02C_REQUEST,
+        input_schema=_REL02C_SCHEMA, allow_literal_clause_recovery=True,
+    )
+    assert query == "Windows 11의 WSL2 설치 방법"
+    assert query in _REL02C_REQUEST
+    assert "installation" not in query
+    assert "검색" not in query
+
+
+@pytest.mark.parametrize("case", [
+    "unmatched_grammar", "extra_action", "inner_action", "private_text", "unsafe_raw",
+    "phone_number", "unknown_name", "duplicate_name", "non_explicit", "secret_ref",
+    "write_hint", "no_risk_hint", "ambiguous", "no_anchor",
+    "schema_constraint", "max_length", "explicit_query", "raw_mismatch",
+])
+def test_literal_clause_recovery_preserves_guards(case: str) -> None:
+    import copy
+
+    raw = _REL02C_REQUEST
+    data = _structured_dict(request_text=raw, entities=copy.deepcopy(_REL02C_ENTITIES))
+    schema = copy.deepcopy(_REL02C_SCHEMA)
+    if case == "unmatched_grammar":
+        raw = raw.replace("공식 문서에서", "인터넷에서")
+    elif case == "extra_action":
+        raw += " 그리고 계정을 삭제해 줘."
+    elif case == "inner_action":
+        raw = raw.replace("설치 방법", "설치하고 계정 삭제 방법")
+    elif case == "phone_number":
+        raw = raw.replace("설치 방법", "010-1234-5678 설치 방법")
+    elif case == "private_text":
+        raw = raw.replace("설치 방법", "비밀번호 1234")
+    elif case == "unsafe_raw":
+        raw = raw.replace("설치 방법", "password example")
+    elif case == "unknown_name":
+        data["entities"][1]["name"] = "account"
+    elif case == "duplicate_name":
+        data["entities"][1]["name"] = "os_version"
+    elif case == "non_explicit":
+        data["entities"][1]["source"] = "MODEL_DERIVED"
+    elif case == "secret_ref":
+        data["entities"][1]["source"] = "SECRET_REFERENCE"
+    elif case == "write_hint":
+        data["risk_hints"] = ["IDEMPOTENT_WRITE"]
+    elif case == "no_risk_hint":
+        data["risk_hints"] = []
+    elif case == "ambiguous":
+        data["ambiguities"] = ["unclear"]
+        data["needs_clarification"] = True
+    elif case == "no_anchor":
+        data["entities"][0]["value"] = "Windows Server"
+    elif case == "schema_constraint":
+        schema["properties"]["query"]["pattern"] = "^other$"
+    elif case == "max_length":
+        schema["properties"]["query"]["maxLength"] = 5
+    elif case == "explicit_query":
+        data["entities"][1]["name"] = "query"
+    if case != "raw_mismatch":
+        data["request_text"] = raw
+    else:
+        raw += " extra"
+    structured = StructuredRequestV1.model_validate(data)
+    assert _compose_docs_search_query(
+        structured=structured, raw_request_text=raw, input_schema=schema,
+        allow_literal_clause_recovery=True,
+    ) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remote_name,policy_risk,expected", [
+    ("microsoft_docs_search", "READ_ONLY", True),
+    ("microsoft_docs_search", "IDEMPOTENT_WRITE", False),
+    ("weather_lookup", "READ_ONLY", False),
+])
+async def test_rel02c_literal_recovery_in_builder(
+    db_session: AsyncSession, remote_name: str, policy_risk: str, expected: bool,
+) -> None:
+    seeded = await _seed_building_parameters(
+        db_session, entities=_REL02C_ENTITIES, required=[],
+        input_schema=_REL02C_SCHEMA, remote_name=remote_name,
+        request_text=_REL02C_REQUEST, docs_policy_risk=policy_risk,
+    )
+    outcome = await ParameterBuilderService(db_session).build(
+        agent_request_id=seeded["request_id"]
+    )
+    assert outcome.is_complete is expected
+    if expected:
+        assert outcome.agent_request_status == AgentRequestStatus.PLANNING
+        binding = outcome.bindings["query"]
+        assert binding.provenance == ParameterProvenance.MODEL_DERIVED
+        assert isinstance(binding.binding, LiteralBindingValue)
+        assert binding.binding.value == "Windows 11의 WSL2 설치 방법"
+    else:
+        assert outcome.agent_request_status == AgentRequestStatus.WAITING_INPUT
+        assert outcome.missing_fields == ["query"]
+
+
+def test_literal_clause_recovery_is_not_wsl_specific() -> None:
+    raw = "Microsoft 공식 문서에서 Azure VM의 백업 설정 방법을 검색해 줘."
+    entities = [
+        {"name": "product", "value": "Azure VM", "source": "USER_EXPLICIT"},
+        {"name": "topic", "value": "backup configuration", "source": "USER_EXPLICIT"},
+    ]
+    structured = StructuredRequestV1.model_validate(_structured_dict(
+        request_text=raw, entities=entities,
+    ))
+    assert _compose_docs_search_query(
+        structured=structured, raw_request_text=raw,
+        input_schema=_REL02C_SCHEMA, allow_literal_clause_recovery=True,
+    ) == "Azure VM의 백업 설정 방법"

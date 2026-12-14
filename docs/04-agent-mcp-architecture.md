@@ -221,6 +221,8 @@ Request Analyzer에는 다음 순서로 필요한 정보만 제공한다.
 
 전체 Tool 목록, secret, 다른 사용자의 정보, 내부 Permission 구현상세를 무조건 포함하지 않는다.
 
+MCP-PARAM-02B: Analyzer는 USER_EXPLICIT 문자열 entity.value에 사용자 현재 원문의 연속 부분문자열만 추출하도록 지시한다. 영어 의미 키·intent·capability와 달리 value는 번역·의역·정규화·임의 합성을 하지 않는다. 기존 숫자 등 비문자열 타입과 provenance 계약은 유지하며, 추가 모델 호출은 하지 않는다.
+
 ---
 
 ## 6. Tool 후보검색
@@ -502,6 +504,8 @@ LOOP_CONTEXT
 선택적 입력 누락 방지(MCP-PARAM-01B): 선택 후보의 READ_ONLY evidence, 필수 입력 없음, 선언된 입력이 민감정보명이 아닌 단일 string이며 의미 있는 default 또는 별도 pattern이 없는 경우에 한해, 미매핑 USER_EXPLICIT 문자열 또는 직접 명명된 잘못된 USER_EXPLICIT/CONVERSATION_CONFIRMED 입력이 있고 유효한 비공백 literal binding이 없다면 해당 요청을 `WAITING_INPUT`으로 전환한다. 기존 `MISSING_PARAMETER` 질문의 required에 해당 필드를 포함하고 `pattern: "\\S"`로 비공백 문자열을 요구한다. 응답은 기존 owner-scoped clarification과 `CONVERSATION_CONFIRMED` provenance를 통해 `RETRIEVING`으로 재개한다. ToolVersion 스키마, 필수입력 coverage, 권한 및 ToolPolicy는 변경하지 않는다. 정상 무인자 Tool, 복수 선택적 입력, write/UNKNOWN 후보, secret reference, 사용자 입력 근거 없는 선택적 생략은 기존 동작을 유지한다. 이 제한적 guard는 모든 업무상 필수 입력의 의미 판정을 보장하지 않는다.
 
 문서 검색 query 복구(MCP-PARAM-02A): 기존 binding이 없고 허가된 현재 ACTIVE/VALID `microsoft_docs_search`의 선택 후보 및 live ToolPolicy가 READ_ONLY이며 단일 string query 스키마인 경우만 적용한다. 명시적 사용자 entity 중 허용된 문서 검색 의미 필드 2~5개의 원문에 실제 존재하는 문자열을 합성하며, 기존 `MODEL_DERIVED` provenance로 저장한다. 기존 query, 불명확한 요청, 비허용 필드·출처·스키마 제약, 민감/URL 형태의 텍스트는 복구하지 않는다. 전체 요청의 자동 전달, 새 값 생성, 추가 모델 호출, 권한/승인/실행 정책 변경은 하지 않는다. 실패 시 기존 clarification guard가 유지된다. Alignment 빈 매핑과 거부는 값 없는 별도 로그로 구분한다.
+
+MCP-PARAM-02B: PARAM-02A의 모든 진입 조건과 entity 이름·개수·provenance·안전 문자열·스키마 검사는 유지한다. 원문과 불일치하는 문자열 entity가 있는 경우에만 별도 제한적 원문 검색 구절 복구를 허용한다. READ_ONLY risk hint가 명시되고, 한국어 Microsoft 공식 문서 검색 요청의 전체 문형이 일치하며, 검색 대상 구절에 실제 원문 일치 entity가 하나 이상 존재할 때만 원문 검색 대상(출처 지정 및 답변 요청 제외)을 사용한다. 비밀번호 등 민감 표현·추가 행동·비지원 문형은 거부한다. 의역 entity 값이나 전체 요청을 전송하지 않으며, 일반 Tool 또는 기존 query에 적용하지 않는다. 기존 entity 직접 합성 및 clarification guard를 유지한다. 해당 문형 밖에서 모델이 원문을 보존하지 않으면 기존 확인 요청으로 남는다.
 
 
 ---
