@@ -318,6 +318,7 @@ class AgentRunChatResultView(BaseModel):
     summary_text: str | None
     truncated: bool
     steps: list[AgentRunChatStepView] = []
+    result_details: list[dict[str, str]] = Field(default_factory=list)
 
 
 def _safe_auto_execute(
@@ -847,6 +848,7 @@ async def get_agent_run_chat_result(
         ],
         summary_text=result.summary_text,
         truncated=result.truncated,
+        result_details=result.result_details,
         steps=[
             AgentRunChatStepView(
                 step_key=step.step_key,

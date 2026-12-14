@@ -539,6 +539,56 @@ describe('AgentRunLive — chat phase 1', () => {
     expect(mocks.createExecution).not.toHaveBeenCalled();
   });
 
+  it('expands only the matching saved Tool detail without executing again', async () => {
+    mocks.latest.mockResolvedValue(row('READY'));
+    mocks.getSelection.mockResolvedValue({ request: row('READY'), selection: selection() });
+    mocks.progress.mockResolvedValue(stage('READY'));
+    mocks.listExecutions.mockResolvedValue({
+      items: [{ id: executionId, status: 'SUCCEEDED', agent_request_id: requestId }],
+      page: 1, page_size: 1, total: 1,
+    });
+    mocks.chatResult.mockResolvedValue({
+      agent_request_id: requestId, execution_id: executionId,
+      execution_status: 'SUCCEEDED', available: true, unavailable_reason: null,
+      tool_name: '문서 조회', display_items: [], summary_text: '조회 결과입니다.',
+      truncated: true, result_details: [
+        { title: 'WSL guide 0', url: 'https://learn.microsoft.com/docs/0', unknown: 'HIDDEN' },
+      ],
+    });
+    renderLive(`/run/${conversationId}`);
+    const toggle = await screen.findByRole('button', { name: '실제 조회 결과 펼쳐보기' });
+    expect(screen.queryByText('WSL guide 0')).toBeNull();
+    fireEvent.click(toggle);
+    expect(screen.getByText('WSL guide 0')).toBeTruthy();
+    expect(screen.getByText('https://learn.microsoft.com/docs/0').tagName).toBe('DD');
+    expect(screen.queryByText('HIDDEN')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '실제 조회 결과 접기' }));
+    expect(screen.queryByText('WSL guide 0')).toBeNull();
+    expect(mocks.submit).not.toHaveBeenCalled();
+    expect(mocks.createExecution).not.toHaveBeenCalled();
+  });
+
+  it('does not show Tool detail from another execution', async () => {
+    mocks.latest.mockResolvedValue(row('READY'));
+    mocks.getSelection.mockResolvedValue({ request: row('READY'), selection: selection() });
+    mocks.progress.mockResolvedValue(stage('READY'));
+    mocks.listExecutions.mockResolvedValue({
+      items: [{ id: executionId, status: 'SUCCEEDED', agent_request_id: requestId }],
+      page: 1, page_size: 1, total: 1,
+    });
+    mocks.chatResult.mockResolvedValue({
+      agent_request_id: requestId, execution_id: 'other-execution',
+      execution_status: 'SUCCEEDED', available: true, unavailable_reason: null,
+      tool_name: '문서 조회', display_items: [], summary_text: '조회 결과입니다.',
+      truncated: false, result_details: [{ title: 'STALE_DETAIL' }],
+    });
+    renderLive(`/run/${conversationId}`);
+    await waitFor(() => expect(mocks.chatResult).toHaveBeenCalled());
+    await screen.findByText('조회 결과입니다.');
+    expect(screen.queryByRole('button', { name: '실제 조회 결과 펼쳐보기' })).toBeNull();
+    expect(screen.queryByText('STALE_DETAIL')).toBeNull();
+  });
+
   it('uses each real tool name from the terminal result instead of step keys', async () => {
     mocks.latest.mockResolvedValue(row('READY'));
     mocks.getSelection.mockResolvedValue({ request: row('READY'), selection: selection() });

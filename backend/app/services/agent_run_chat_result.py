@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -81,6 +82,8 @@ class AgentRunChatResult:
     steps: list[ChatStepStatus] = field(default_factory=list)
     # Internal only: bounded, schema-declared facts for answer composition.
     safe_evidence: Any | None = None
+    # Public, narrower than the internal model evidence; never raw JSON.
+    result_details: list[dict[str, str]] = field(default_factory=list)
 
 
 def _utf8_json_size(value: Any) -> int:
@@ -372,6 +375,117 @@ def _schema_declared_evidence(
     )
 
 
+# Public detail view is intentionally narrower than model evidence. Only known
+# business fields and record containers are traversed, never arbitrary JSON.
+_DETAIL_FIELDS = {
+    "title": "title", "name": "name", "status": "status",
+    "url": "url", "uri": "url", "href": "url", "link": "url",
+    "contenturl": "url", "ticketid": "ticket_id",
+    "priority": "priority", "count": "count", "total": "total",
+    "totalcount": "total",
+}
+_DETAIL_CONTAINERS = frozenset({
+    "results", "items", "documents", "records", "pets", "pet", "data", "tickets",
+})
+_DETAIL_SECRET = re.compile(
+    r"(?i)(?:password|passwd|secret|token|credential|authorization|"
+    r"api[\s_-]*key|private[\s_-]*key|bearer|cookie|비밀번호|암호|토큰|인증키|"
+    r"비밀|-----BEGIN|\bsk[-_]|[A-Za-z0-9_-]{32,})"
+)
+
+
+def _detail_schema_safe(schema: Any) -> bool:
+    if not isinstance(schema, dict):
+        return False
+    if any(key in schema for key in (
+        "$ref", "allOf", "oneOf", "anyOf", "not", "if", "then", "else",
+    )):
+        return False
+    for key, value in schema.items():
+        normalized = re.sub(r"[^a-z]", "", str(key).lower())
+        if any(word in normalized for word in ("secret", "sensitive", "writeonly", "password")):
+            if value is not False:
+                return False
+    return not any(
+        isinstance(schema.get(key), str) and _DETAIL_SECRET.search(schema[key])
+        for key in ("title", "description")
+    )
+
+
+def _detail_scalar(value: Any, schema: Any, label: str) -> str | None:
+    if not _detail_schema_safe(schema):
+        return None
+    declared = schema.get("type")
+    if isinstance(declared, list) and len(declared) == 2 and "null" in declared:
+        declared = next((item for item in declared if item != "null"), None)
+    if label in {"priority", "count", "total"} and declared == "integer":
+        return str(value) if type(value) is int and 0 <= value <= 1_000_000_000 else None
+    if declared != "string" or not isinstance(value, str):
+        return None
+    if label in {"count", "total"}:
+        return None
+    if (
+        not value.strip() or not value.isprintable()
+        or REDACTION_MARKER in value or "[TRUNCATED]" in value
+        or _DETAIL_SECRET.search(value) or "@" in value
+    ):
+        return None
+    if label == "url":
+        if schema.get("format") not in (None, "", "uri", "uri-reference"):
+            return None
+        # No encoded paths, query parameters, fragments, credentials or links
+        # with suspicious long tokens. URLs remain plain text in the UI.
+        return value if len(value) <= 400 and "%" not in value and _whole_url(value) else None
+    if schema.get("format") not in (None, ""):
+        return None
+    if len(value) > 200 or re.search(r"(?i)https?://", value):
+        return None
+    return value
+
+
+def _public_result_details(value: Any, schema: Any) -> list[dict[str, str]]:
+    """Project complete, allowlisted fields from the already validated payload.
+
+    A small display-only summary, not arbitrary output or a DLP guarantee.
+    No clipping of values before credential checks. Unknown fields, schema
+    annotations indicating sensitivity and unstructured content are excluded.
+    """
+    rows: list[dict[str, str]] = []
+
+    def visit(node: Any, spec: Any, depth: int) -> None:
+        if len(rows) >= 10 or depth > 4 or not _detail_schema_safe(spec):
+            return
+        if spec.get("type") == "array" and isinstance(node, list):
+            for item in node[:20]:
+                visit(item, spec.get("items"), depth + 1)
+            return
+        if spec.get("type") != "object" or not isinstance(node, dict):
+            return
+        properties = spec.get("properties")
+        if not isinstance(properties, dict):
+            return
+        row: dict[str, str] = {}
+        children: list[tuple[Any, Any]] = []
+        for key, child_schema in list(properties.items())[:100]:
+            if not _allowed_evidence_key(key) or key not in node:
+                continue
+            normalized = re.sub(r"[_-]", "", key.lower())
+            label = _DETAIL_FIELDS.get(normalized)
+            if label is not None and label not in row:
+                projected = _detail_scalar(node[key], child_schema, label)
+                if projected is not None:
+                    row[label] = projected
+            elif normalized in _DETAIL_CONTAINERS:
+                children.append((node[key], child_schema))
+        if row and _utf8_json_size([*rows, row]) <= CHAT_EVIDENCE_MAX_BYTES:
+            rows.append(row)
+        for child, child_schema in children:
+            visit(child, child_schema, depth + 1)
+
+    visit(value, schema, 0)
+    return rows
+
+
 class AgentRunChatResultService:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -601,6 +715,10 @@ class AgentRunChatResultService:
             truncated=evidence_truncated,
             steps=step_statuses,
             safe_evidence=schema_evidence,
+            result_details=(
+                _public_result_details(_schema_validation_payload(structured), output_schema)
+                if execution.source_type == "AGENT_REQUEST" else []
+            ),
         )
 
     async def _latest_owned_execution(

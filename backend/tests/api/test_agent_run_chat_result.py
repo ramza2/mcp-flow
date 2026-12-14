@@ -37,6 +37,7 @@ async def test_chat_result_no_execution_and_foreign_404(
     body = empty.json()
     assert body["available"] is False
     assert body["unavailable_reason"] == "NO_EXECUTION"
+    assert body["result_details"] == []
     assert body["display_items"] == []
 
     # No Execution means no LLM call, and a deterministic answer.
@@ -306,6 +307,7 @@ async def test_chat_result_schema_invalid_fail_closed(
     body = result.json()
     assert body["available"] is False
     assert body["unavailable_reason"] == "SCHEMA_INVALID"
+    assert body["result_details"] == []
     assert body["display_items"] == []
 
 
@@ -699,6 +701,7 @@ async def test_chat_result_composes_generic_schema_declared_tool(
     if expected_unavailable is not None:
         assert result.json()["available"] is False
         assert result.json()["unavailable_reason"] == expected_unavailable
+        assert result.json()["result_details"] == []
         assert result.json()["display_items"] == []
         assert "DONT_SEND_SECRET" not in result.text
 
@@ -715,8 +718,17 @@ async def test_chat_result_composes_generic_schema_declared_tool(
         return
     assert result.json()["available"] is True
     assert result.json()["display_items"] == []
-    assert "INC-42" not in result.text
-    assert "WSL guide" not in result.text
+    details = result.json()["result_details"]
+    if large_docs:
+        assert len(details) == 10
+        assert details[0] == {
+            "title": "WSL guide 0", "url": "https://learn.microsoft.com/docs/0",
+        }
+        assert "한글 WSL 개발 환경 문서" not in result.text
+    else:
+        assert details == [{"ticket_id": "INC-42", "priority": "2"}]
+    assert "safe_evidence" not in result.json()
+    assert "DONT_SEND_UNDECLARED" not in result.text
     assert "DONT_SEND_SECRET" not in result.text
     assert "HTTP 200" not in result.text
     assert result.json()["truncated"] is large_docs

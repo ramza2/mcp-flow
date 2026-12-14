@@ -8,6 +8,7 @@ from app.services.agent_run_chat_result import (
     _extract_pets_list,
     _is_factory_runtime_wrapper,
     _project_pets,
+    _public_result_details,
     _schema_declared_evidence,
     _schema_validation_payload,
     _utf8_json_size,
@@ -221,3 +222,37 @@ def test_projection_preserves_zero_false_and_ignores_unsupported_schema() -> Non
     )
     assert safe == {"count": 0, "enabled": False}
     assert not truncated
+
+
+def test_public_details_allowlisted_complete_rows() -> None:
+    raw = {"results": [
+        {"title": "WSL guide", "contentUrl": "https://learn.microsoft.com/docs/1",
+         "content": "HIDDEN_BODY", "metadata": "HIDDEN_META", "api_key": "HIDDEN_KEY",
+         "unknown": "HIDDEN_UNKNOWN"},
+        {"title": "password: hidden", "contentUrl": "https://example.org/?token=hidden"},
+        {"title": "x" * 201, "contentUrl": "https://example.org/%73ecret"},
+    ]}
+    assert _public_result_details(raw, _DOCUMENT_SCHEMA) == [
+        {"title": "WSL guide", "url": "https://learn.microsoft.com/docs/1"},
+    ]
+    assert _public_result_details(raw, None) == []
+
+
+def test_public_details_respects_schema_annotations_and_limits() -> None:
+    schema = {"type": "object", "properties": {
+        "title": {"type": "string", "writeOnly": True},
+        "count": {"type": "integer"},
+        "results": {"type": "array", "items": {"type": "object", "properties": {
+            "title": {"type": "string"},
+            "name": {"type": "string", "x-sensitive": True},
+        }}},
+    }}
+    raw = {"title": "HIDDEN", "count": 0, "results": [
+        {"title": f"문서 {i}", "name": "HIDDEN"} for i in range(30)
+    ]}
+    rows = _public_result_details(raw, schema)
+    assert rows[0] == {"count": "0"}
+    assert rows[1] == {"title": "문서 0"}
+    assert len(rows) == 10
+    assert "HIDDEN" not in str(rows)
+    assert _utf8_json_size(rows) <= CHAT_EVIDENCE_MAX_BYTES
