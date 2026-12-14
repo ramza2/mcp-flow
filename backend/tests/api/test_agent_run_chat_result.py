@@ -754,19 +754,28 @@ async def test_chat_result_composes_generic_schema_declared_tool(
     fallback = case in {"large_docs_fake_url", "large_docs_model_error"}
     assert response["generated"] is not fallback
     if fallback:
-        assert response["fallback_reason"] == "MODEL_UNAVAILABLE_OR_INVALID"
+        expected_reason = {
+            "large_docs_fake_url": "MODEL_ANSWER_LINK_REJECTED",
+            "large_docs_model_error": "MODEL_PROVIDER_ERROR",
+        }[case]
+        assert response["fallback_reason"] == expected_reason
         assert "자연어 답변을 생성하지 못했습니다" in response["answer_text"]
         assert "invented.example" not in response["answer_text"]
     elif large_docs:
         assert response["answer_text"].startswith(answer_text)
+        assert response["fallback_reason"] is None
     else:
         assert response["answer_text"] == answer_text
+        assert response["fallback_reason"] is None
+    assert len(model_inputs) == 1
     evidence = model_inputs[0]["evidence"]
     if large_docs:
         rows = evidence["results"]
         assert 1 < len(rows) < 10
         assert rows[0]["title"] == "WSL guide 0"
-        assert rows[0]["contentUrl"] == "https://learn.microsoft.com/docs/0"
+        # Source URLs are server-only; the model must not echo or invent them.
+        assert all(set(row) <= {"title", "content"} for row in rows)
+        assert "https://" not in json.dumps(evidence)
         assert rows[0]["content"]
         assert "https://learn.microsoft.com/docs/0" in response["answer_text"]
         assert "문장별 인용 아님" in response["answer_text"]
@@ -777,7 +786,15 @@ async def test_chat_result_composes_generic_schema_declared_tool(
             if "https://" in line
         ]
         assert 1 <= len(source_urls) <= 3
-        assert set(source_urls) <= {row["contentUrl"] for row in rows if "contentUrl" in row}
+        # Match the server sources to actual projected result details AND the
+        # same bounded evidence rows sent to the model (by unique title).
+        evidence_titles = {row["title"] for row in rows}
+        expected_urls = [
+            row["url"] for row in details if row["title"] in evidence_titles
+        ][:3]
+        assert source_urls == expected_urls
+        assert len(source_urls) == len(set(source_urls))
+        assert len(response["answer_text"]) <= 2_400
         if not fallback:
             cached = await authenticated_db_client.post(
                 f"/api/v1/agent-requests/{request_id}/compose-answer"
