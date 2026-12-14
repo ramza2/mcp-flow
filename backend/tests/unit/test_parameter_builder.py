@@ -7,7 +7,11 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from app.agent.parameter_builder import ParameterBuilderService, _validate_input_schema
+from app.agent.parameter_builder import (
+    ParameterBuilderService,
+    _compose_docs_search_query,
+    _validate_input_schema,
+)
 from app.core.errors import AppError
 from app.domain.enums import (
     AgentRequestStatus,
@@ -28,6 +32,7 @@ from app.repositories.clarification_request import ClarificationRequestRepositor
 from app.repositories.llm_profile import LLMProfileRepository
 from app.repositories.mcp_server import MCPServerRepository
 from app.repositories.mcp_tool import MCPToolRepository
+from app.repositories.mcp_tool_policy import MCPToolPolicyRepository
 from app.repositories.parameter_build import ParameterBuildRepository
 from app.repositories.tool_selection import ToolSelectionRepository
 from app.repositories.user import UserRepository
@@ -86,6 +91,9 @@ async def _seed_building_parameters(
     selected_tool_version_id: uuid.UUID | None = None,
     decision: str = "AUTO_SELECT",
     candidate_risk: str = "READ_ONLY",
+    remote_name: str = "weather_lookup",
+    request_text: str = "서울 날씨 알려줘",
+    docs_policy_risk: str = "READ_ONLY",
     create_selection_run: bool = True,
     leave_status: str = AgentRequestStatus.BUILDING_PARAMETERS.value,
 ) -> dict[str, Any]:
@@ -135,8 +143,8 @@ async def _seed_building_parameters(
     tools = MCPToolRepository(session)
     tool = await tools.create_tool(
         mcp_server_id=server.id,
-        remote_name="weather_lookup",
-        display_name="weather_lookup",
+        remote_name=remote_name,
+        display_name=remote_name,
         tags=["weather"],
         status="ACTIVE",
     )
@@ -154,6 +162,22 @@ async def _seed_building_parameters(
         remote_description="lookup weather",
         input_schema=schema,
     )
+    if remote_name == "microsoft_docs_search":
+        tool.current_version_id = tool_version.id
+        await MCPToolPolicyRepository(session).create(
+            mcp_tool_id=tool.id,
+            risk_class=docs_policy_risk,
+            requires_confirmation=False,
+            requires_approval=False,
+            approval_policy_id=None,
+            timeout_ms=30000,
+            max_attempts=1,
+            backoff_policy=None,
+            max_result_bytes=64000,
+            allow_auto_select=True,
+            data_classification=None,
+            policy_metadata=None,
+        )
     await AgentToolGrantRepository(session).replace_all(
         version.id,
         [
@@ -172,8 +196,8 @@ async def _seed_building_parameters(
         conversation_id=conv.id,
         owner_id=user.id,
         role=ConversationMessageRole.USER,
-        content={"text": "서울 날씨 알려줘"},
-        content_text="서울 날씨 알려줘",
+        content={"text": request_text},
+        content_text=request_text,
     )
     request = await AgentRequestService(session).create_received(
         conversation_id=conv.id,
@@ -181,7 +205,7 @@ async def _seed_building_parameters(
         agent_version_id=version.id,
         source_message_id=message.id,
     )
-    structured = _structured_dict(entities=entities)
+    structured = _structured_dict(entities=entities, request_text=request_text)
     await AgentRequestService(session).compare_and_set_status(
         request.id,
         expected_statuses=[AgentRequestStatus.RECEIVED],
@@ -949,3 +973,109 @@ async def test_single_text_guard_preserves_other_optional_semantics(
         assert set(result.bindings) == {"query"}
     else:
         assert result.bindings == {}
+
+
+_DOCS_REQUEST = "Microsoft 공식 문서에서 Windows 11의 WSL2 설치 방법을 검색해 줘."
+_DOCS_ENTITIES = [
+    {"name": "os_version", "value": "Windows 11", "source": "USER_EXPLICIT"},
+    {"name": "feature", "value": "WSL2", "source": "USER_EXPLICIT"},
+    {"name": "documentation_type", "value": "설치 방법", "source": "USER_EXPLICIT"},
+]
+_DOCS_SCHEMA = {
+    "type": "object",
+    "properties": {"query": {"type": "string"}},
+    "required": [],
+}
+
+
+def test_docs_query_composes_only_explicit_terms() -> None:
+    structured = StructuredRequestV1.model_validate(
+        _structured_dict(request_text=_DOCS_REQUEST, entities=_DOCS_ENTITIES)
+    )
+    assert _compose_docs_search_query(
+        structured=structured, raw_request_text=_DOCS_REQUEST,
+        input_schema=_DOCS_SCHEMA,
+    ) == "Windows 11 WSL2 설치 방법"
+
+
+@pytest.mark.parametrize("case", [
+    "unknown_name", "duplicate_name", "non_explicit", "invented_value",
+    "secret_reference", "sensitive_text", "url", "ambiguous", "mismatched_request",
+    "explicit_query", "multiple_properties", "schema_pattern", "max_length",
+    "default", "write_hint", "single_entity",
+])
+def test_docs_query_fails_closed(case: str) -> None:
+    import copy
+
+    request_text = _DOCS_REQUEST
+    data = _structured_dict(request_text=request_text, entities=copy.deepcopy(_DOCS_ENTITIES))
+    schema = copy.deepcopy(_DOCS_SCHEMA)
+    if case == "unknown_name":
+        data["entities"][0]["name"] = "account"
+    elif case == "duplicate_name":
+        data["entities"][1]["name"] = "OS_VERSION"
+    elif case == "non_explicit":
+        data["entities"][1]["source"] = "MODEL_DERIVED"
+    elif case == "invented_value":
+        data["entities"][1]["value"] = "Windows Server"
+    elif case == "secret_reference":
+        data["entities"][1]["source"] = "SECRET_REFERENCE"
+    elif case in ("sensitive_text", "url"):
+        request_text += " password=example" if case == "sensitive_text" else " https://example.com"
+        data["request_text"] = request_text
+    elif case == "ambiguous":
+        data["ambiguities"] = ["unclear"]
+        data["needs_clarification"] = True
+    elif case == "mismatched_request":
+        request_text += " extra"
+    elif case == "explicit_query":
+        data["entities"][1]["name"] = "query"
+    elif case == "multiple_properties":
+        schema["properties"]["limit"] = {"type": "integer"}
+    elif case == "schema_pattern":
+        schema["properties"]["query"]["pattern"] = "^other$"
+    elif case == "max_length":
+        schema["properties"]["query"]["maxLength"] = 5
+    elif case == "default":
+        schema["properties"]["query"]["default"] = "all"
+    elif case == "write_hint":
+        data["risk_hints"] = ["IDEMPOTENT_WRITE"]
+    elif case == "single_entity":
+        data["entities"] = data["entities"][:1]
+    structured = StructuredRequestV1.model_validate(data)
+    assert _compose_docs_search_query(
+        structured=structured, raw_request_text=request_text, input_schema=schema,
+    ) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("remote_name,policy_risk,expected", [
+    ("microsoft_docs_search", "READ_ONLY", True),
+    ("microsoft_docs_search", "IDEMPOTENT_WRITE", False),
+    ("weather_lookup", "READ_ONLY", False),
+])
+async def test_docs_query_recovery_in_builder(
+    db_session: AsyncSession, remote_name: str, policy_risk: str, expected: bool,
+) -> None:
+    seeded = await _seed_building_parameters(
+        db_session,
+        entities=_DOCS_ENTITIES,
+        required=[],
+        input_schema=_DOCS_SCHEMA,
+        remote_name=remote_name,
+        request_text=_DOCS_REQUEST,
+        docs_policy_risk=policy_risk,
+    )
+    outcome = await ParameterBuilderService(db_session).build(
+        agent_request_id=seeded["request_id"]
+    )
+    assert outcome.is_complete is expected
+    if expected:
+        assert outcome.agent_request_status == AgentRequestStatus.PLANNING
+        binding = outcome.bindings["query"]
+        assert binding.provenance == ParameterProvenance.MODEL_DERIVED
+        assert isinstance(binding.binding, LiteralBindingValue)
+        assert binding.binding.value == "Windows 11 WSL2 설치 방법"
+    else:
+        assert outcome.agent_request_status == AgentRequestStatus.WAITING_INPUT
+        assert outcome.missing_fields == ["query"]
