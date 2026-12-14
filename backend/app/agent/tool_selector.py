@@ -758,6 +758,10 @@ class ToolSelectorService:
         )
         try:
             if not isinstance(payload, dict):
+                logger.info(
+                    "tool_selector entity_alignment_invalid agent_request_id=%s",
+                    agent_request_id,
+                )
                 return structured, []
             response = EntityAlignmentResponse.model_validate(payload)
         except ValidationError:
@@ -767,6 +771,12 @@ class ToolSelectorService:
             )
             return structured, []
 
+        if not response.mappings:
+            logger.info(
+                "tool_selector entity_alignment_empty agent_request_id=%s",
+                agent_request_id,
+            )
+            return structured, []
         aligned = apply_entity_alignments(
             structured,
             response.mappings,
@@ -775,6 +785,10 @@ class ToolSelectorService:
             allow_optional=allow_optional,
         )
         if aligned is None:
+            logger.info(
+                "tool_selector entity_alignment_rejected agent_request_id=%s",
+                agent_request_id,
+            )
             return structured, []
 
         # Persist remapped names for Parameter Builder; values/provenance unchanged.

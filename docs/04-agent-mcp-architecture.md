@@ -501,6 +501,8 @@ LOOP_CONTEXT
 
 선택적 입력 누락 방지(MCP-PARAM-01B): 선택 후보의 READ_ONLY evidence, 필수 입력 없음, 선언된 입력이 민감정보명이 아닌 단일 string이며 의미 있는 default 또는 별도 pattern이 없는 경우에 한해, 미매핑 USER_EXPLICIT 문자열 또는 직접 명명된 잘못된 USER_EXPLICIT/CONVERSATION_CONFIRMED 입력이 있고 유효한 비공백 literal binding이 없다면 해당 요청을 `WAITING_INPUT`으로 전환한다. 기존 `MISSING_PARAMETER` 질문의 required에 해당 필드를 포함하고 `pattern: "\\S"`로 비공백 문자열을 요구한다. 응답은 기존 owner-scoped clarification과 `CONVERSATION_CONFIRMED` provenance를 통해 `RETRIEVING`으로 재개한다. ToolVersion 스키마, 필수입력 coverage, 권한 및 ToolPolicy는 변경하지 않는다. 정상 무인자 Tool, 복수 선택적 입력, write/UNKNOWN 후보, secret reference, 사용자 입력 근거 없는 선택적 생략은 기존 동작을 유지한다. 이 제한적 guard는 모든 업무상 필수 입력의 의미 판정을 보장하지 않는다.
 
+문서 검색 query 복구(MCP-PARAM-02A): 기존 binding이 없고 허가된 현재 ACTIVE/VALID `microsoft_docs_search`의 선택 후보 및 live ToolPolicy가 READ_ONLY이며 단일 string query 스키마인 경우만 적용한다. 명시적 사용자 entity 중 허용된 문서 검색 의미 필드 2~5개의 원문에 실제 존재하는 문자열을 합성하며, 기존 `MODEL_DERIVED` provenance로 저장한다. 기존 query, 불명확한 요청, 비허용 필드·출처·스키마 제약, 민감/URL 형태의 텍스트는 복구하지 않는다. 전체 요청의 자동 전달, 새 값 생성, 추가 모델 호출, 권한/승인/실행 정책 변경은 하지 않는다. 실패 시 기존 clarification guard가 유지된다. Alignment 빈 매핑과 거부는 값 없는 별도 로그로 구분한다.
+
 
 ---
 

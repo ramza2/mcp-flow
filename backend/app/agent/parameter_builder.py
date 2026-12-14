@@ -7,6 +7,7 @@ MCP tools/call, LLM, or SecretResolver.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -30,6 +31,7 @@ from app.repositories.agent_request import AgentRequestRepository
 from app.repositories.agent_tool_grant import AgentToolGrantRepository
 from app.repositories.clarification_request import ClarificationRequestRepository
 from app.repositories.mcp_tool import MCPToolRepository
+from app.repositories.mcp_tool_policy import MCPToolPolicyRepository
 from app.repositories.parameter_build import ParameterBuildRepository
 from app.repositories.tool_selection import ToolSelectionRepository
 from app.schemas.parameter_binding import (
@@ -67,6 +69,7 @@ class ParameterBuilderService:
         self._request_service = AgentRequestService(session)
         self._selections = ToolSelectionRepository(session)
         self._tools = MCPToolRepository(session)
+        self._policies = MCPToolPolicyRepository(session)
         self._grants = AgentToolGrantRepository(session)
         self._parameter_builds = ParameterBuildRepository(session)
         self._clarifications = ClarificationRequestRepository(session)
@@ -198,6 +201,40 @@ class ParameterBuilderService:
             properties=properties,
             required=required,
         )
+        # Recover a narrowly supported documentation search query without
+        # another LLM call or a raw-request fallback. Existing bindings win.
+        if (
+            selected_candidate.risk_class == RiskClass.READ_ONLY.value
+            and set(properties) == {"query"}
+            and not bindings
+        ):
+            tool = await self._tools.get(tool_version.mcp_tool_id)
+            if (
+                tool is not None
+                and tool.status == "ACTIVE"
+                and tool.current_version_id == tool_version.id
+                and tool.remote_name == "microsoft_docs_search"
+            ):
+                policy = await self._policies.get_by_tool_id(tool.id)
+                if policy is not None and policy.risk_class == RiskClass.READ_ONLY.value:
+                    query = _compose_docs_search_query(
+                        structured=structured,
+                        raw_request_text=request.raw_request_text,
+                        input_schema=tool_version.input_schema,
+                    )
+                    if query is not None:
+                        bindings["query"] = ParameterBinding(
+                            provenance=ParameterProvenance.MODEL_DERIVED,
+                            binding=LiteralBindingValue(
+                                kind=BindingKind.LITERAL, value=query
+                            ),
+                        )
+                        missing_fields = [name for name in missing_fields if name != "query"]
+                        logger.info(
+                            "parameter_builder docs_query_composed "
+                            "agent_request_id=%s tool_version_id=%s entity_count=%s",
+                            request.id, tool_version.id, len(structured.entities),
+                        )
         # A schema-optional search/filter can still be essential to this
         # particular request. Never guess its value or change the Tool schema.
         guarded_field = _unresolved_single_text_input(
@@ -544,6 +581,103 @@ def _map_entities_to_bindings(
             seen_missing.add(name)
             deduped.append(name)
     return bindings, deduped
+
+
+# Deliberately narrow documentation-search contract. Do not treat arbitrary
+# query-shaped tool inputs or arbitrary analyzer entities as external search text.
+_DOCS_QUERY_ENTITY_NAMES = frozenset({
+    "os_version", "feature", "documentation_type", "product", "topic",
+    "platform", "technology", "version", "keyword", "keywords",
+})
+_DOCS_QUERY_SAFE_SCHEMA_KEYS = frozenset({
+    "type", "description", "title", "default", "minLength", "maxLength",
+})
+_DOCS_QUERY_SAFE_ROOT_KEYS = frozenset({
+    "type", "properties", "required", "additionalProperties",
+    "description", "title", "$schema",
+})
+_DOCS_QUERY_UNSAFE = re.compile(
+    r"(?i)(?:https?://|www\.|@|[\x00-\x1f\x7f]|"
+    r"\b(?:password|passwd|secret|token|credential|authorization|bearer|"
+    r"api[_ -]?key|private[_ -]?key|cookie)\b|"
+    r"[A-Za-z0-9_-]{32,}|\[REDACTED\]|\[TRUNCATED\])"
+)
+
+
+def _compose_docs_search_query(
+    *,
+    structured: StructuredRequestV1,
+    raw_request_text: str,
+    input_schema: Any,
+) -> str | None:
+    """Compose only literal, user-supplied documentation search terms.
+
+    No new semantic values, full raw request forwarding, credentials, ambiguous
+    names, or schema constraints are inferred. Return None to preserve the
+    existing missing-parameter guard whenever this narrow contract is not met.
+    """
+    if (
+        structured.request_text != raw_request_text
+        or structured.needs_clarification
+        or any(hint != RiskClass.READ_ONLY for hint in structured.risk_hints)
+        or not isinstance(input_schema, dict)
+        or set(input_schema) - _DOCS_QUERY_SAFE_ROOT_KEYS
+        or input_schema.get("type") not in (None, "object")
+        or input_schema.get("required", []) not in ([], ["query"])
+        or not 2 <= len(structured.entities) <= 5
+    ):
+        return None
+    props = input_schema.get("properties")
+    if not isinstance(props, dict) or set(props) != {"query"}:
+        return None
+    schema = props["query"]
+    if (
+        not isinstance(schema, dict)
+        or set(schema) - _DOCS_QUERY_SAFE_SCHEMA_KEYS
+        or schema.get("type") != "string"
+        or schema.get("default") not in (None, "")
+    ):
+        return None
+    # Reject suspicious original text rather than forwarding part of a
+    # credential-bearing request merely because an entity had an allowed name.
+    if _DOCS_QUERY_UNSAFE.search(raw_request_text):
+        return None
+    names: set[str] = set()
+    values: list[str] = []
+    raw_cf = raw_request_text.casefold()
+    for entity in structured.entities:
+        name = _normalize_name(entity.name)
+        value = entity.value
+        if (
+            name not in _DOCS_QUERY_ENTITY_NAMES
+            or name in names
+            or entity.source != ParameterProvenance.USER_EXPLICIT
+            or not isinstance(value, str)
+        ):
+            return None
+        value = value.strip()
+        if (
+            not 1 <= len(value) <= 100
+            or not value.isprintable()
+            or _DOCS_QUERY_UNSAFE.search(value)
+            or value.casefold() not in raw_cf
+        ):
+            return None
+        names.add(name)
+        if not any(value.casefold() == seen.casefold() for seen in values):
+            values.append(value)
+    if len(values) < 2:
+        return None
+    query = " ".join(values)
+    minimum = schema.get("minLength", 0)
+    maximum = schema.get("maxLength", 240)
+    if (
+        type(minimum) is not int
+        or type(maximum) is not int
+        or not 0 <= minimum <= len(query) <= min(maximum, 240)
+    ):
+        return None
+    return query
 
 
 def _unresolved_single_text_input(
