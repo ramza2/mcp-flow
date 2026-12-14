@@ -270,7 +270,8 @@ def test_model_view_omits_urls_but_server_preserves_references() -> None:
          "content": "Run wsl.exe to open WSL."},
         {"title": "설정", "url": "https://learn.microsoft.com/b", "snippet": "설정 안내"},
     ]})
-    payload = json.loads(_build_messages(question="설치법과 URL 알려줘", result=result)[1]["content"])
+    messages = _build_messages(question="설치법과 URL 알려줘", result=result)
+    payload = json.loads(messages[1]["content"])
     assert payload["evidence"] == {"results": [
         {"title": "WSL 설치", "content": "Run wsl.exe to open WSL."},
         {"title": "설정", "snippet": "설정 안내"},
