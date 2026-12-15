@@ -1075,7 +1075,7 @@ async def test_docs_query_recovery_in_builder(
         binding = outcome.bindings["query"]
         assert binding.provenance == ParameterProvenance.MODEL_DERIVED
         assert isinstance(binding.binding, LiteralBindingValue)
-        assert binding.binding.value == "Windows 11 WSL2 설치 방법"
+        assert binding.binding.value == "Windows 11의 WSL2 설치 방법"
     else:
         assert outcome.agent_request_status == AgentRequestStatus.WAITING_INPUT
         assert outcome.missing_fields == ["query"]
@@ -1219,3 +1219,38 @@ def test_literal_clause_recovery_is_not_wsl_specific() -> None:
         structured=structured, raw_request_text=raw,
         input_schema=_REL02C_SCHEMA, allow_literal_clause_recovery=True,
     ) == "Azure VM의 백업 설정 방법"
+
+
+def test_document_type_alias_is_scoped_and_duplicate_fails_closed() -> None:
+    entities = [
+        {"name": "os_version", "value": "Windows 11", "source": "USER_EXPLICIT"},
+        {"name": "feature", "value": "WSL2", "source": "USER_EXPLICIT"},
+        {"name": "document_type", "value": "공식 문서", "source": "USER_EXPLICIT"},
+    ]
+    data = _structured_dict(request_text=_REL02C_REQUEST, entities=entities)
+    structured = StructuredRequestV1.model_validate(data)
+    assert _compose_docs_search_query(
+        structured=structured, raw_request_text=_REL02C_REQUEST,
+        input_schema=_REL02C_SCHEMA, allow_literal_clause_recovery=True,
+        require_literal_clause=True,
+    ) == "Windows 11의 WSL2 설치 방법"
+    # An alias cannot widen the old literal-entity fallback outside the
+    # explicitly recognized full request grammar.
+    unsupported = _REL02C_REQUEST + " 그리고 계정을 삭제해 줘."
+    assert _compose_docs_search_query(
+        structured=StructuredRequestV1.model_validate(
+            _structured_dict(request_text=unsupported, entities=entities)
+        ),
+        raw_request_text=unsupported, input_schema=_REL02C_SCHEMA,
+        allow_literal_clause_recovery=True,
+    ) is None
+    entities.append({
+        "name": "documentation_type", "value": "공식 문서", "source": "USER_EXPLICIT",
+    })
+    structured = StructuredRequestV1.model_validate(
+        _structured_dict(request_text=_REL02C_REQUEST, entities=entities)
+    )
+    assert _compose_docs_search_query(
+        structured=structured, raw_request_text=_REL02C_REQUEST,
+        input_schema=_REL02C_SCHEMA, allow_literal_clause_recovery=True,
+    ) is None

@@ -343,7 +343,8 @@ C = 0.25 * retrieval
 | 후보 없음 | 미지원 (`NO_MATCH` / `REJECTED`) |
 | 검증된 LLM rerank 후보 전원의 `llm_fit_score`가 정확히 `0` | 명시적 미지원 (`NO_MATCH` / `REJECTED`) — 필수입력 coverage와 무관. Entity Alignment를 호출하지 않는다. Retrieval 점수만으로 의미 적합성을 판단하지 않으며, `0` 이외의 fit threshold를 도입하지 않는다 |
 | 필수입력 미충족 (`required_input_coverage < 1.0`) 이고 위 명시적 미지원에 해당하지 않음 | clarification (`CLARIFY` / `WAITING_INPUT`) |
-| `C < confirmation_threshold` 이면서 필수입력은 충족 | 미지원 (`NO_MATCH` / `REJECTED`) — 구체 missing parameter가 없으면 WAITING_INPUT로 두지 않는다 |
+| `C < confirmation_threshold` 이면서 필수입력은 충족, 아래 제한적 원문 검색 확인 조건 충족 | 사용자 확인 (`CONFIRM` / `WAITING_CONFIRMATION`) — 점수·threshold 변경 및 자동선택 금지 |
+| `C < confirmation_threshold` 이면서 필수입력은 충족, 위 조건 미충족 | 미지원 (`NO_MATCH` / `REJECTED`) — 구체 missing parameter가 없으면 WAITING_INPUT로 두지 않는다 |
 | `C >= auto_select_threshold`, margin `>= 0.10`, 필수입력 충족, ToolPolicy 존재, `allow_auto_select=true`, confirmation 미요구, ambiguities 비어 있음 | 자동선택 가능 (`AUTO_SELECT`) |
 | `C >= confirmation_threshold` 이면서 자동선택 조건을 충족하지 못함 (margin 부족, ambiguities, policy/confirmation gate 등) | 사용자 확인 (`CONFIRM`) |
 | `requires_approval` | Selection 단계 confirmation을 강제하지 않는다 (Execution Approval 영역) |
@@ -353,7 +354,9 @@ C = 0.25 * retrieval
 
 수치는 `09-test-strategy.md`의 Evaluation Dataset으로 calibration한다.
 
-Entity Alignment는 허가된 rerank top-1 후보에 대해서만 최대 1회 수행한다. 누락된 필수 입력을 우선한다. 필수 입력이 모두 존재하는 READ_ONLY 후보에 한해 아직 바인딩되지 않은 선택적 입력도 기존 `USER_EXPLICIT` entity의 이름을 1:1로 재매핑할 수 있다. 값과 provenance는 보존하며, 입력명 충돌·미등록 대상·빈 선택적 값·credential 계열 선택적 입력은 허용하지 않는다. write/UNKNOWN Tool의 선택적 매핑은 확장하지 않는다. 선택적 입력을 필수 입력으로 변경하지 않으며 기존 coverage·confidence·confirmation 기준을 유지한다. 유효하지 않거나 빈 매핑 응답은 기존 entity를 유지한다. 선택적 입력이 업무상 필수인지 판정하는 별도 정책은 이 범위에 포함하지 않는다.
+MCP-SEL-01A: Reranker는 각 허가 후보를 동일한 의미 적합도 척도로 평가하도록 지시한다. 정확한 기능 일치, 부분 적합, 미지원 점수와 검색 순위·파라미터 충족률의 역할을 구분한다. 기존 sparse rerank 응답 허용 및 confidence 수식은 유지한다. 제한적 예외는 검색 및 rerank top-1이 동일한 `microsoft_docs_search`이고 양의 fit, ambiguity/missing 없음, READ_ONLY 후보이며 단일 선택적 문자열 query를 갖는 경우에만 검토한다. 현재 사용자 ACTIVE/실행 권한/정확한 Tool resource grant, AgentVersion ALLOW 및 무제약, ACTIVE Server/Tool, 현재 VALID ToolVersion, 동일 revision의 READ_ONLY ToolPolicy 및 approval 미요구를 DB에서 재검증한다. PARAM-02B의 안전한 원문 검색 구절 증명이 있어야 한다. 증명된 query는 optional Entity Alignment로 임의의 일부 단어에 재매핑하지 않는다. 이 경우 기존 NO_MATCH의 원인이 confirmation threshold 미달이면 CONFIRM만 허용하며 기존 사용자 확인·Plan Validation·실행 권한/승인 게이트를 통과해야 한다. 점수는 원래 값 그대로 저장하고 registry snapshot에 값 없는 confirmation basis를 기록한다. 명시적 미지원(전원 fit 0), 비허용 Tool, WRITE/UNKNOWN, ambiguity, 인증/정책 불일치, 민감·비지원 문형, 필수입력 누락은 예외 대상이 아니다. 새 상태·권한·모델 호출을 추가하지 않는다.
+
+Entity Alignment는 허가된 rerank top-1 후보에 대해서만 최대 1회 수행한다. 누락된 필수 입력을 우선한다. 필수 입력이 모두 존재하는 READ_ONLY 후보에 한해 아직 바인딩되지 않은 선택적 입력도 기존 `USER_EXPLICIT` entity의 이름을 1:1로 재매핑할 수 있다. 값과 provenance는 보존하며, 입력명 충돌·미등록 대상·빈 선택적 값·credential 계열 선택적 입력은 허용하지 않는다. write/UNKNOWN Tool의 선택적 매핑은 확장하지 않는다. 선택적 입력을 필수 입력으로 변경하지 않으며 기존 coverage·confidence 기준과 위 제한적 확인 조건을 유지한다. 원문 검색 구절 증명이 확보된 선택적 query는 이 매핑을 생략한다. 유효하지 않거나 빈 매핑 응답은 기존 entity를 유지한다. 선택적 입력이 업무상 필수인지 판정하는 별도 정책은 이 범위에 포함하지 않는다.
 
 ---
 
@@ -506,6 +509,8 @@ LOOP_CONTEXT
 문서 검색 query 복구(MCP-PARAM-02A): 기존 binding이 없고 허가된 현재 ACTIVE/VALID `microsoft_docs_search`의 선택 후보 및 live ToolPolicy가 READ_ONLY이며 단일 string query 스키마인 경우만 적용한다. 명시적 사용자 entity 중 허용된 문서 검색 의미 필드 2~5개의 원문에 실제 존재하는 문자열을 합성하며, 기존 `MODEL_DERIVED` provenance로 저장한다. 기존 query, 불명확한 요청, 비허용 필드·출처·스키마 제약, 민감/URL 형태의 텍스트는 복구하지 않는다. 전체 요청의 자동 전달, 새 값 생성, 추가 모델 호출, 권한/승인/실행 정책 변경은 하지 않는다. 실패 시 기존 clarification guard가 유지된다. Alignment 빈 매핑과 거부는 값 없는 별도 로그로 구분한다.
 
 MCP-PARAM-02B: PARAM-02A의 모든 진입 조건과 entity 이름·개수·provenance·안전 문자열·스키마 검사는 유지한다. 원문과 불일치하는 문자열 entity가 있는 경우에만 별도 제한적 원문 검색 구절 복구를 허용한다. READ_ONLY risk hint가 명시되고, 한국어 Microsoft 공식 문서 검색 요청의 전체 문형이 일치하며, 검색 대상 구절에 실제 원문 일치 entity가 하나 이상 존재할 때만 원문 검색 대상(출처 지정 및 답변 요청 제외)을 사용한다. 비밀번호 등 민감 표현·추가 행동·비지원 문형은 거부한다. 의역 entity 값이나 전체 요청을 전송하지 않으며, 일반 Tool 또는 기존 query에 적용하지 않는다. 기존 entity 직접 합성 및 clarification guard를 유지한다. 해당 문형 밖에서 모델이 원문을 보존하지 않으면 기존 확인 요청으로 남는다.
+
+MCP-SEL-01A: 해당 문서 검색 전용 경로의 지원 원문 문형에서만 `document_type`을 `documentation_type`의 별칭으로 처리하고 중복 canonical 이름은 거부한다. 별칭을 사용한 경우 원문 검색 구절 증명이 없으면 기존 entity 합성으로 우회하지 않는다. 원문 구절 복구가 허용된 호출에서 전체 지원 문형이 일치하면 모든 entity가 원문에 존재하더라도 검색 대상 원문 전체를 우선 사용한다(부분 entity만 합성하여 설치/설정 의미가 누락되지 않도록 함). 기존 명시 query 바인딩 우선, 비지원 문형의 기존 literal entity 합성 및 guard는 유지한다. Selector와 Builder가 순수 query 검증 함수를 공유하되 Selector는 Parameter Build/Execution을 수행하지 않는다.
 
 
 ---

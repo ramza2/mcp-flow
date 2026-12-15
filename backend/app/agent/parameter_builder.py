@@ -7,7 +7,6 @@ MCP tools/call, LLM, or SecretResolver.
 from __future__ import annotations
 
 import logging
-import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -15,6 +14,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent.docs_search_query import compose_docs_search_query as _compose_docs_search_query
 from app.audit.sanitize import _is_sensitive_key
 from app.core.errors import AppError
 from app.domain.enums import (
@@ -231,12 +231,13 @@ class ParameterBuilderService:
                             ),
                         )
                         missing_fields = [name for name in missing_fields if name != "query"]
-                        used_literal_clause = any(
-                            isinstance(entity.value, str)
-                            and entity.value.strip().casefold()
-                            not in request.raw_request_text.casefold()
-                            for entity in structured.entities
-                        )
+                        used_literal_clause = _compose_docs_search_query(
+                            structured=structured,
+                            raw_request_text=request.raw_request_text,
+                            input_schema=tool_version.input_schema,
+                            allow_literal_clause_recovery=True,
+                            require_literal_clause=True,
+                        ) is not None
                         logger.info(
                             "parameter_builder docs_query_composed agent_request_id=%s "
                             "tool_version_id=%s entity_count=%s mode=%s",
@@ -589,155 +590,6 @@ def _map_entities_to_bindings(
             seen_missing.add(name)
             deduped.append(name)
     return bindings, deduped
-
-
-# Deliberately narrow documentation-search contract. Do not treat arbitrary
-# query-shaped tool inputs or arbitrary analyzer entities as external search text.
-_DOCS_QUERY_ENTITY_NAMES = frozenset({
-    "os_version", "feature", "documentation_type", "product", "topic",
-    "platform", "technology", "version", "keyword", "keywords",
-})
-_DOCS_QUERY_SAFE_SCHEMA_KEYS = frozenset({
-    "type", "description", "title", "default", "minLength", "maxLength",
-})
-_DOCS_QUERY_SAFE_ROOT_KEYS = frozenset({
-    "type", "properties", "required", "additionalProperties",
-    "description", "title", "$schema",
-})
-_DOCS_QUERY_UNSAFE = re.compile(
-    r"(?i)(?:https?://|www\.|@|[\x00-\x1f\x7f]|"
-    r"\b(?:password|passwd|secret|token|credential|authorization|bearer|"
-    r"api[_ -]?key|private[_ -]?key|cookie)\b|"
-    r"[A-Za-z0-9_-]{32,}|\[REDACTED\]|\[TRUNCATED\])"
-)
-
-
-# An explicit Korean document-search clause, not a generic raw-request fallback.
-# Only the search object is exported; the source and output instruction are
-# excluded. Fullmatch prevents dropping additional actions or constraints.
-_DOCS_LITERAL_CLAUSE = re.compile(
-    r"(?i)(?:Microsoft|마이크로소프트) +공식 +문서에서 +"
-    r"(?P<query>[A-Za-z0-9가-힣][A-Za-z0-9가-힣 ._+-]{0,239}?)"
-    r"(?:을|를) +검색(?:해 *(?:줘|주세요)|해주세요|하고 +"
-    r"(?:(?:주요 +)?(?:설치|설정|사용|구성|업데이트|문제 해결) +절차와 +)?"
-    r"참고 +문서 +주소를 +알려 *(?:줘|주세요))[.!]?"
-)
-_DOCS_LITERAL_SENSITIVE = re.compile(
-    r"비밀번호|패스워드|인증정보|인증키|접근키|비밀키|개인정보|"
-    r"주민등록|계좌번호|카드번호|전화번호|휴대폰|휴대전화|연락처|"
-    r"이메일|여권번호|인증코드|토큰|쿠키|"
-    r"(?i:[a-z0-9-]+\.[a-z]{2,63}\b)|"
-    r"(?<!\d)\d{6,}(?!\d)|(?<!\d)\d{2,4}[- ]\d{2,4}[- ]\d{3,4}(?!\d)"
-)
-_DOCS_LITERAL_ACTION = re.compile(
-    r"(?:검색|조회|삭제|수정|변경|생성|전송|실행|등록|설치|중지|시작)"
-    r"(?:하고|한 +후|한 +다음|해 *줘|해 *주세요|하라)|그리고|그런 +다음"
-)
-
-
-def _recover_literal_docs_clause(
-    raw_request_text: str, literal_values: list[str],
-) -> str | None:
-    """Recover an exact search object, never reconstruct a translated entity."""
-    match = _DOCS_LITERAL_CLAUSE.fullmatch(raw_request_text)
-    if match is None or _DOCS_LITERAL_SENSITIVE.search(raw_request_text):
-        return None
-    query = match.group("query")
-    if _DOCS_LITERAL_ACTION.search(query):
-        return None
-    # Require a surviving grounded entity within the extracted search object.
-    # No translated or ungrounded entity is used to create the query.
-    if not any(value.casefold() in query.casefold() for value in literal_values):
-        return None
-    return query
-
-
-def _compose_docs_search_query(
-    *,
-    structured: StructuredRequestV1,
-    raw_request_text: str,
-    input_schema: Any,
-    allow_literal_clause_recovery: bool = False,
-) -> str | None:
-    """Compose only literal, user-supplied documentation search terms.
-
-    All existing schema, provenance, risk and sensitive-text checks apply.
-    The optional recovery is enabled only behind the live docs-tool guard:
-    when explicit strings were paraphrased, recover a narrowly recognized
-    original search clause, not the ungrounded values or full raw request.
-    """
-    if (
-        structured.request_text != raw_request_text
-        or structured.needs_clarification
-        or any(hint != RiskClass.READ_ONLY for hint in structured.risk_hints)
-        or not isinstance(input_schema, dict)
-        or set(input_schema) - _DOCS_QUERY_SAFE_ROOT_KEYS
-        or input_schema.get("type") not in (None, "object")
-        or input_schema.get("required", []) not in ([], ["query"])
-        or not 2 <= len(structured.entities) <= 5
-    ):
-        return None
-    props = input_schema.get("properties")
-    if not isinstance(props, dict) or set(props) != {"query"}:
-        return None
-    schema = props["query"]
-    if (
-        not isinstance(schema, dict)
-        or set(schema) - _DOCS_QUERY_SAFE_SCHEMA_KEYS
-        or schema.get("type") != "string"
-        or schema.get("default") not in (None, "")
-    ):
-        return None
-    # Reject suspicious original text rather than forwarding part of a
-    # credential-bearing request merely because an entity had an allowed name.
-    if _DOCS_QUERY_UNSAFE.search(raw_request_text):
-        return None
-    names: set[str] = set()
-    values: list[str] = []
-    has_ungrounded_value = False
-    raw_cf = raw_request_text.casefold()
-    for entity in structured.entities:
-        name = _normalize_name(entity.name)
-        value = entity.value
-        if (
-            name not in _DOCS_QUERY_ENTITY_NAMES
-            or name in names
-            or entity.source != ParameterProvenance.USER_EXPLICIT
-            or not isinstance(value, str)
-        ):
-            return None
-        value = value.strip()
-        if (
-            not 1 <= len(value) <= 100
-            or not value.isprintable()
-            or _DOCS_QUERY_UNSAFE.search(value)
-        ):
-            return None
-        names.add(name)
-        if value.casefold() not in raw_cf:
-            has_ungrounded_value = True
-            continue
-        if not any(value.casefold() == seen.casefold() for seen in values):
-            values.append(value)
-    if has_ungrounded_value:
-        if not allow_literal_clause_recovery or RiskClass.READ_ONLY not in structured.risk_hints:
-            return None
-        query = _recover_literal_docs_clause(raw_request_text, values)
-        if query is None:
-            return None
-    else:
-        if len(values) < 2:
-            return None
-        query = " ".join(values)
-    minimum = schema.get("minLength", 0)
-    maximum = schema.get("maxLength", 240)
-    if (
-        type(minimum) is not int
-        or type(maximum) is not int
-        or not 0 <= minimum <= len(query) <= min(maximum, 240)
-    ):
-        return None
-    return query
 
 
 def _unresolved_single_text_input(
