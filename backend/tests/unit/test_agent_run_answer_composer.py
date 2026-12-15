@@ -6,10 +6,12 @@ import json
 import uuid
 
 from app.services.agent_run_answer_composer import (
+    _answer_prompt_evidence,
     _answer_validation,
     _build_messages,
     _evidence_contains_wsl_exe,
     _fallback_text,
+    _reference_section,
     _validated_answer,
     _with_references,
 )
@@ -383,6 +385,7 @@ def test_composer_fallback_reports_validation_reason_without_retry(monkeypatch, 
     assert provider.generate_json.await_count == 1
     assert provider.generate_json.call_args.kwargs["parameters"]["max_tokens"] == 1_024
     assert "MODEL_ANSWER_LINK_REJECTED" in caplog.text
+    assert "category=SCHEME_OR_AUTHORITY" in caplog.text
     assert "PRIVATE_MODEL_VALUE" not in caplog.text
     assert "PRIVATE_MODEL_VALUE" not in response.answer_text
 
@@ -440,3 +443,191 @@ def test_composer_persists_valid_body_with_server_sources(monkeypatch) -> None:
     assert append.call_args.kwargs["owner_id"] == owner
     assert append.call_args.kwargs["execution_id"] == result.execution_id
     assert append.call_args.kwargs["content_text"] == response.answer_text
+
+
+# REL-04C's actual model body was not retained. These fixtures cover distinct
+# link-rejection mechanisms using synthetic documentation evidence.
+
+
+def test_model_evidence_omits_embedded_links_without_expanding_budget() -> None:
+    evidence = {
+        "results": [{
+            "title": "WSL 설치",
+            "content": "Run wsl.exe --install and reboot. https://example.org/private "
+            "Read www.example.org/a next. ＨＴＴＰＳ：／／example.org/full",
+            "contentUrl": "https://learn.microsoft.com/a",
+            "url": ["https://example.org/array"],
+            "snippet": "Use https://wsl.exe/path for an unrelated URL.",
+        }],
+    }
+    projected = _answer_prompt_evidence(evidence)
+    encoded = json.dumps(projected, ensure_ascii=False)
+    assert "wsl.exe --install and reboot." in encoded
+    assert "Read" in encoded and "next." in encoded
+    assert "example.org" not in encoded
+    assert "https://" not in encoded
+    assert "contentUrl" not in encoded and '"url"' not in encoded
+    assert not _evidence_contains_wsl_exe(
+        _answer_prompt_evidence({"content": "https://wsl.exe/path"})
+    )
+    assert _utf8_json_size_for_test(projected) <= _utf8_json_size_for_test(evidence)
+    assert evidence["results"][0]["contentUrl"] == "https://learn.microsoft.com/a"
+
+
+def _utf8_json_size_for_test(value) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def test_extended_inline_command_must_match_full_evidence() -> None:
+    evidence = {"content": "In PowerShell, run wsl.exe --install -d Ubuntu. Restart."}
+    answer = "관리자 PowerShell에서 \x60wsl.exe --install -d Ubuntu\x60를 실행합니다."
+    assert _answer_validation(
+        {"answer": answer}, model_evidence=evidence,
+    ) == (answer, None)
+    assert _answer_validation(
+        {"answer": answer}, model_evidence={"content": "Run wsl.exe"},
+    ) == (None, "MODEL_ANSWER_LINK_REJECTED")
+    for invalid in (
+        "https://\x60wsl.exe --install -d Ubuntu\x60",
+        "\x60wsl.exe --install -d Ubuntu\x60/path",
+        "\x60wsl.exe --install -d Ubuntu\x60.example.org",
+        "\x60wsl.exe --install -d Ubuntu\x60／path",
+        "[\x60wsl.exe --install -d Ubuntu\x60](/fake)",
+        "\x60wsl.exe --install -d Debian\x60",
+        "\x60wsl.exe --install -d ubuntu\x60",
+        "\x60wsl.exe --install;evil\x60",
+        "\x60wsl.exe https://example.org\x60",
+        "\x60setup.exe --install\x60",
+        "\x60ｗｓｌ．ｅｘｅ --install\x60",
+        "\x60wſl.exe --install\x60",
+    ):
+        assert _answer_validation(
+            {"answer": invalid}, model_evidence=evidence, allow_wsl_exe=True,
+        ) == (None, "MODEL_ANSWER_LINK_REJECTED")
+
+
+def test_only_exact_trailing_server_reference_rows_are_removed() -> None:
+    result = _result(evidence=[
+        {"title": "설치", "url": "https://learn.microsoft.com/a"},
+        {"title": "설정", "url": "https://learn.microsoft.com/b"},
+    ])
+    section = _reference_section(result)
+    body = "관리자 PowerShell에서 설치 명령을 실행합니다."
+    answer = (
+        body + "\n\n참고 문서:\n- https://learn.microsoft.com/a"
+        "\n출처: https://learn.microsoft.com/b"
+    )
+    assert _answer_validation(
+        {"answer": answer}, source_section=section,
+    ) == (body, None)
+    combined = _with_references(body, result)
+    assert combined is not None
+    assert combined.count("https://learn.microsoft.com/a") == 1
+    assert combined.count("https://learn.microsoft.com/b") == 1
+    assert _answer_validation(
+        {"answer": "참고 문서:\n- https://learn.microsoft.com/a"},
+        source_section=section,
+    ) == (None, "MODEL_ANSWER_EMPTY")
+    for rejected in (
+        body + "\nhttps://learn.microsoft.com/a?secret=x",
+        body + "\nhttps://learn.microsoft.com/a/other",
+        body + "\nhttps://learn.microsoft.com/a.example.org",
+        body + "\n[출처](https://learn.microsoft.com/a)",
+        body + " https://learn.microsoft.com/a",
+        body + "\nhttps://learn.microsoft.com/a\n추가 설명입니다.",
+        "https://example.org/unknown\n" + body + "\nhttps://learn.microsoft.com/a",
+        body + "\nhttps://learn.microsoft.com/a\nhttps://example.org/unknown",
+    ):
+        assert _answer_validation(
+            {"answer": rejected}, source_section=section,
+        ) == (None, "MODEL_ANSWER_LINK_REJECTED")
+    assert _answer_validation(
+        {"answer": body + "\nhttps://learn.microsoft.com/a"},
+    ) == (None, "MODEL_ANSWER_LINK_REJECTED")
+
+
+def test_source_echo_cannot_bypass_original_validation() -> None:
+    section = _reference_section(_result(evidence={"url": "https://learn.microsoft.com/a"}))
+    for answer, reason in (
+        ("[REDACTED]\nhttps://learn.microsoft.com/a", "MODEL_ANSWER_REDACTED"),
+        ("가" * 1_500 + "\nhttps://learn.microsoft.com/a", "MODEL_ANSWER_TOO_LONG"),
+        ("본문\u200b\nhttps://learn.microsoft.com/a", "MODEL_ANSWER_CONTROL_CHARACTER"),
+    ):
+        assert _answer_validation(
+            {"answer": answer}, source_section=section,
+        ) == (None, reason)
+    assert _answer_validation(
+        {"answer": "본문\nhttps://learn.microsoft.com/a", "other": "private"},
+        source_section=section,
+    ) == (None, "MODEL_RESPONSE_SHAPE_INVALID")
+
+
+def test_unrendered_reference_cannot_be_removed_from_body() -> None:
+    urls = ["https://example.org/" + ch * 370 for ch in "abc"]
+    result = _result(evidence=[{"url": url} for url in urls])
+    section = _reference_section(result)
+    assert urls[0] in section and urls[2] not in section
+    assert _answer_validation(
+        {"answer": "본문입니다.\n" + urls[2]}, source_section=section,
+    ) == (None, "MODEL_ANSWER_LINK_REJECTED")
+
+
+def test_rel04c_document_answer_persists_without_model_links(monkeypatch, caplog) -> None:
+    import asyncio
+    import logging
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.services.agent_run_answer_composer import AgentRunAnswerComposer
+    from app.services.agent_run_chat_result import AgentRunChatResultService
+    from app.services.conversation import ConversationService
+
+    url = "https://learn.microsoft.com/a"
+    result = replace(
+        _result(evidence={"title": "WSL", "url": url,
+                          "content": "Run wsl.exe --install. Restart. See " + url}),
+        display_items=[],
+    )
+    monkeypatch.setattr(AgentRunChatResultService, "get_for_owner", AsyncMock(
+        return_value=result,
+    ))
+    profile = SimpleNamespace(
+        provider="OPENAI_COMPATIBLE", model="test", base_url="https://llm.test/v1",
+        credential_secret_id=None, request_timeout_ms=60_000,
+    )
+    monkeypatch.setattr(
+        "app.services.agent_run_answer_composer.LLMProfileRepository.get",
+        AsyncMock(return_value=profile),
+    )
+    request = SimpleNamespace(
+        agent_version_id=uuid.uuid4(), conversation_id=uuid.uuid4(),
+        raw_request_text="WSL 설치 절차와 참고 주소를 알려줘.",
+    )
+    session = SimpleNamespace(
+        get=AsyncMock(side_effect=[request, SimpleNamespace(llm_profile_id=uuid.uuid4())]),
+        commit=AsyncMock(), execute=AsyncMock(),
+    )
+    body = "관리자 PowerShell에서 \x60wsl.exe --install\x60을 실행하고 재시작합니다."
+    provider = SimpleNamespace(generate_json=AsyncMock(
+        return_value={"answer": body + "\n참고 문서:\n- " + url},
+    ))
+    append = AsyncMock()
+    monkeypatch.setattr(ConversationService, "append_message", append)
+    composer = AgentRunAnswerComposer(session=session, model_provider=provider)
+    monkeypatch.setattr(composer, "_cached", AsyncMock(return_value=None))
+    with caplog.at_level(logging.INFO):
+        response = asyncio.run(composer.compose_for_owner(
+            agent_request_id=result.agent_request_id, requester_id=uuid.uuid4(),
+        ))
+    assert response.generated and not response.from_cache
+    assert response.fallback_reason is None
+    assert response.answer_text.startswith(body + "\n\n")
+    assert response.answer_text.count(url) == 1
+    assert provider.generate_json.await_count == 1
+    assert append.await_count == 1
+    assert append.call_args.kwargs["content_text"] == response.answer_text
+    model_payload = json.loads(provider.generate_json.call_args.kwargs["messages"][1]["content"])
+    assert url not in json.dumps(model_payload)
+    assert "source_echo_removed" in caplog.text
+    assert url not in caplog.text
