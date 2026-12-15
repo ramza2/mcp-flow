@@ -1649,3 +1649,268 @@ def test_optional_alignment_rejects_invalid_target_or_empty_value(
         optional_inputs=["query", "api_key"],
         allow_optional=True,
     ) is None
+
+
+# Recorded REL-01D/02C/03C scores, with synthetic registry IDs.
+# REL-03C values reconstructed from original-text match, names and lengths;
+# its complete raw analyzer payload was deliberately not exported.
+_REL_DOCS_QUESTION = (
+    "Microsoft 공식 문서에서 Windows 11의 WSL2 설치 방법을 검색하고 "
+    "주요 설치 절차와 참고 문서 주소를 알려줘."
+)
+_REL_DOCS_PARAPHRASED = [
+    {"name": "os_version", "value": "Windows 11", "source": "USER_EXPLICIT"},
+    {"name": "feature", "value": "WSL2 installation method", "source": "USER_EXPLICIT"},
+    {"name": "documentation_type", "value": "official Microsoft documentation",
+     "source": "USER_EXPLICIT"},
+]
+_REL_DOCS_LITERAL = [
+    {"name": "os_version", "value": "Windows 11", "source": "USER_EXPLICIT"},
+    {"name": "feature", "value": "WSL2", "source": "USER_EXPLICIT"},
+    {"name": "document_type", "value": "공식 문서", "source": "USER_EXPLICIT"},
+]
+
+
+async def _seed_rel_docs_candidate(
+    db_session: AsyncSession,
+    user_id: uuid.UUID,
+    agent_version_id: uuid.UUID,
+    *,
+    case: str,
+) -> RetrievedToolCandidate:
+    from dataclasses import replace
+
+    from app.models.auth import Permission, ResourceGrant, Role, RolePermission, UserRole
+    from app.repositories.agent_tool_grant import AgentToolGrantRepository
+    from app.repositories.mcp_server import MCPServerRepository
+    from app.repositories.mcp_tool import MCPToolRepository
+    from app.repositories.mcp_tool_policy import MCPToolPolicyRepository
+    from sqlalchemy import select
+
+    server = await MCPServerRepository(db_session).create(
+        code=f"srv-{uuid.uuid4().hex[:8]}",
+        name="Docs",
+        transport_type="STREAMABLE_HTTP",
+        endpoint_url="https://mcp.test/mcp",
+        status="INACTIVE" if case == "inactive_server" else "ACTIVE",
+    )
+    tools = MCPToolRepository(db_session)
+    tool = await tools.create_tool(
+        mcp_server_id=server.id,
+        remote_name="microsoft_docs_search",
+        display_name="Docs search",
+        tags=["docs"],
+        status="ACTIVE",
+    )
+    schema = {
+        "type": "object",
+        "properties": {"query": {"type": "string", "default": None}},
+    }
+    if case == "wrong_schema":
+        schema["properties"]["query"]["pattern"] = "^other$"
+    version = await tools.create_version(
+        mcp_tool_id=tool.id,
+        version_no=1,
+        content_hash=uuid.uuid4().hex,
+        validation_status="INVALID" if case == "invalid_version" else "VALID",
+        remote_description="Search Microsoft documentation",
+        input_schema=schema,
+    )
+    tool.current_version_id = None if case == "not_current" else version.id
+    policy = await MCPToolPolicyRepository(db_session).create(
+        mcp_tool_id=tool.id,
+        risk_class="IDEMPOTENT_WRITE" if case == "live_write" else "READ_ONLY",
+        requires_confirmation=False,
+        requires_approval=False,
+        approval_policy_id=None,
+        timeout_ms=30000,
+        max_attempts=1,
+        backoff_policy=None,
+        max_result_bytes=64000,
+        allow_auto_select=True,
+        data_classification=None,
+        policy_metadata=None,
+    )
+    await AgentToolGrantRepository(db_session).replace_all(
+        agent_version_id,
+        [{
+            "mcp_tool_id": tool.id,
+            "effect": "DENY" if case == "denied_agent" else "ALLOW",
+            "parameter_constraints": {} if case == "constraints" else None,
+        }],
+    )
+    role = Role(code=f"role-{uuid.uuid4().hex[:8]}", name="Operator")
+    permission = (await db_session.execute(
+        select(Permission).where(Permission.code == "mcp.tool.execute")
+    )).scalar_one_or_none()
+    if permission is None:
+        permission = Permission(code="mcp.tool.execute", name="Execute")
+        db_session.add(permission)
+    db_session.add(role)
+    await db_session.flush()
+    db_session.add(UserRole(user_id=user_id, role_id=role.id))
+    if case != "no_permission":
+        db_session.add(RolePermission(role_id=role.id, permission_id=permission.id))
+    if case != "no_resource_grant":
+        db_session.add(ResourceGrant(
+            user_id=user_id, resource_type="MCP_TOOL", resource_id=tool.id,
+        ))
+    await db_session.commit()
+    return replace(
+        _candidate(_descriptor(
+            tool_version_id=version.id,
+            name="microsoft_docs_search",
+            required_inputs=(),
+            optional_inputs=("query",),
+            retrieval_score=0.5,
+            description="Search Microsoft documentation",
+        )),
+        mcp_tool_id=tool.id,
+        tool_policy_id=policy.id,
+        tool_policy_lock_version=policy.lock_version + (1 if case == "stale_policy" else 0),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case,fit,expected_confidence", [
+    ("rel01d", 0.85, 0.785),
+    ("rel02c", 0.85, 0.785),
+    ("rel03c", 0.50, 0.575),
+    ("rel03c_cancel", 0.50, 0.575),
+])
+async def test_rel_docs_selector_confirmation_builder_regression(
+    db_session: AsyncSession, case: str, fit: float, expected_confidence: float,
+) -> None:
+    from app.agent.parameter_builder import ParameterBuilderService
+    from app.models.execution import Execution
+    from app.repositories.clarification_request import ClarificationRequestRepository
+    from app.repositories.tool_selection import ToolSelectionRepository
+    from app.schemas.clarification import ClarificationResponseSubmit
+    from app.services.clarification_response import ClarificationResponseService
+    from sqlalchemy import func, select
+
+    request_id, user_id, agent_version_id = await _seed_retrieving(
+        db_session,
+        request_text=_REL_DOCS_QUESTION,
+        entities=_REL_DOCS_LITERAL if case.startswith("rel03c") else _REL_DOCS_PARAPHRASED,
+    )
+    candidate = await _seed_rel_docs_candidate(
+        db_session, user_id, agent_version_id, case=case,
+    )
+    candidates = [
+        candidate,
+        _candidate(_descriptor(retrieval_score=0.491935)),
+        _candidate(_descriptor(retrieval_score=0.484127)),
+    ]
+    llm = _MockLLM({
+        "candidates": [{
+            "tool_version_id": str(candidate.descriptor.tool_version_id),
+            "llm_fit_score": fit,
+            "reason_summary": "공식 문서 검색",
+        }],
+        "ambiguities": [],
+    })
+    outcome = await ToolSelectorService(
+        db_session,
+        model_provider=llm,  # type: ignore[arg-type]
+        tool_retrieval=_MockRetrieval(candidates),  # type: ignore[arg-type]
+    ).select(agent_request_id=request_id)
+    assert outcome.decision == "CONFIRM"
+    assert outcome.agent_request_status == "WAITING_CONFIRMATION"
+    assert outcome.confidence is not None
+    assert outcome.confidence.total == pytest.approx(expected_confidence)
+    assert llm.calls == 1
+    run = await ToolSelectionRepository(db_session).get_latest_for_agent_request(request_id)
+    assert run is not None
+    assert run.selected_tool_version_id == candidate.descriptor.tool_version_id
+    assert run.confidence == pytest.approx(expected_confidence)
+    assert run.threshold_snapshot["confirmation_threshold"] == 0.60
+    assert run.threshold_snapshot["auto_select_threshold"] == 0.82
+    assert ("confirmation_basis" in run.registry_snapshot) is case.startswith("rel03c")
+    if case.startswith("rel03c"):
+        assert run.registry_snapshot["confirmation_basis"] == "VERIFIED_READ_ONLY_LITERAL_QUERY"
+    clarification = await ClarificationRequestRepository(
+        db_session
+    ).get_open_for_agent_request(request_id)
+    assert clarification is not None
+    assert clarification.request_type == "TOOL_CONFIRMATION"
+    assert clarification.status == "OPEN"
+
+    execution_count = select(func.count()).select_from(Execution).where(
+        Execution.agent_request_id == request_id
+    )
+    assert (await db_session.execute(execution_count)).scalar_one() == 0
+
+    # The production confirmation service resumes the same selected Tool.
+    confirmed = await ClarificationResponseService(db_session).submit_response(
+        agent_request_id=request_id,
+        clarification_id=clarification.id,
+        requester_id=user_id,
+        body=ClarificationResponseSubmit(
+            response_payload={"confirmed": case != "rel03c_cancel"}
+        ),
+    )
+    if case == "rel03c_cancel":
+        assert confirmed.agent_request_status == AgentRequestStatus.CANCELLED
+        assert (await db_session.execute(execution_count)).scalar_one() == 0
+        return
+    assert confirmed.agent_request_status == AgentRequestStatus.BUILDING_PARAMETERS
+    result = await ParameterBuilderService(db_session).build(agent_request_id=request_id)
+    assert result.is_complete
+    assert result.agent_request_status == AgentRequestStatus.PLANNING
+    assert result.missing_fields == []
+    assert result.bindings["query"].model_dump(mode="json") == {
+        "provenance": "MODEL_DERIVED",
+        "binding": {"kind": "LITERAL", "value": "Windows 11의 WSL2 설치 방법"},
+    }
+    assert llm.calls == 1
+    assert (await db_session.execute(execution_count)).scalar_one() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "zero_fit", "other_top", "ambiguous", "unsafe", "additional_action",
+    "non_explicit", "wrong_schema", "live_write", "no_permission",
+    "no_resource_grant", "denied_agent", "constraints", "stale_policy",
+    "invalid_version", "inactive_server", "not_current",
+])
+async def test_rel_docs_low_confidence_exception_fails_closed(
+    db_session: AsyncSession, case: str,
+) -> None:
+    import copy
+
+    raw = _REL_DOCS_QUESTION
+    entities = copy.deepcopy(_REL_DOCS_LITERAL)
+    if case == "unsafe":
+        raw = raw.replace("설치 방법", "비밀번호 1234")
+    elif case == "additional_action":
+        raw += " 그리고 계정을 삭제해 줘."
+    elif case == "non_explicit":
+        entities[1]["source"] = "MODEL_DERIVED"
+    request_id, user_id, agent_version_id = await _seed_retrieving(
+        db_session, request_text=raw, entities=entities,
+    )
+    candidate = await _seed_rel_docs_candidate(
+        db_session, user_id, agent_version_id, case=case,
+    )
+    other = _candidate(_descriptor(required_inputs=(), retrieval_score=0.49))
+    candidates = [candidate, other]
+    payload = {
+        "candidates": [{
+            "tool_version_id": str(
+                other.descriptor.tool_version_id if case == "other_top"
+                else candidate.descriptor.tool_version_id
+            ),
+            "llm_fit_score": 0.0 if case == "zero_fit" else 0.50,
+            "reason_summary": "partial fit",
+        }],
+        "ambiguities": ["uncertain"] if case == "ambiguous" else [],
+    }
+    outcome = await ToolSelectorService(
+        db_session,
+        model_provider=_MockLLM(payload),  # type: ignore[arg-type]
+        tool_retrieval=_MockRetrieval(candidates),  # type: ignore[arg-type]
+    ).select(agent_request_id=request_id)
+    assert outcome.decision == "NO_MATCH"
+    assert outcome.selected_candidate is None
+    assert outcome.agent_request_status == "REJECTED"
