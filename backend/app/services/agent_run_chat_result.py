@@ -35,6 +35,28 @@ CHAT_EVIDENCE_MAX_BYTES = 6_144
 # Execution persistence limit. Large evidence is projected, never sent raw.
 CHAT_RESULT_MAX_SOURCE_BYTES = 256_000
 _MAX_EVIDENCE_STRING_CHARS = 400
+# Query-guided excerpt selection is restricted to the known docs-search output.
+_DOC_PREFIX_CHARS = 250
+_DOC_OMISSION = "\n…\n"
+_DOC_QUERY_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_-]{1,39}|[가-힣]{2,20}")
+_DOC_CLI_ANCHOR = re.compile(
+    r"(?<![\w./:@%+-])[A-Za-z][A-Za-z0-9_-]{0,31}(?:\.exe)?"
+    r"(?:[ \t]+--?[A-Za-z][A-Za-z0-9_-]*){1,8}"
+)
+_DOC_STOP_WORDS = frozenset({
+    "microsoft", "official", "documentation", "document", "docs", "search",
+    "please", "tell", "about", "with", "from", "and", "the",
+    "공식", "문서", "문서에서", "검색", "검색하고", "방법", "방법을",
+    "주요", "참고", "주소", "알려줘", "알려주세요",
+})
+_DOC_QUERY_ALIASES = {
+    "설치": ("install", "installation", "setup"),
+    "설정": ("configure", "configuration", "setup"),
+    "버전": ("version",),
+    "확인": ("check", "verify", "list"),
+    "업데이트": ("update", "upgrade"),
+    "삭제": ("remove", "uninstall"),
+}
 _BLOCKED_EVIDENCE_KEYS = frozenset({
     "metadata", "requestmeta", "responsemeta", "requeststate", "inputrequests",
     "bindings", "bindingssnapshot", "secretid", "credentialsecretid",
@@ -84,6 +106,8 @@ class AgentRunChatResult:
     safe_evidence: Any | None = None
     # Public, narrower than the internal model evidence; never raw JSON.
     result_details: list[dict[str, str]] = field(default_factory=list)
+    # Internal policy marker; never part of the public chat-result DTO.
+    document_search: bool = False
 
 
 def _utf8_json_size(value: Any) -> int:
@@ -235,13 +259,94 @@ def _whole_url(value: str) -> bool:
         return False
 
 
+def _document_query_terms(question: str) -> tuple[str, ...]:
+    """Small deterministic lexical vocabulary; not extra evidence or a query."""
+    terms: dict[str, None] = {}
+    for match in _DOC_QUERY_TOKEN.finditer(question[:4_000]):
+        token = match.group(0).casefold()
+        if token not in _DOC_STOP_WORDS:
+            terms[token] = None
+            # Version-labelled product names, e.g. WSL2 -> WSL.
+            stem = re.sub(r"[0-9]+$", "", token)
+            if len(stem) >= 3:
+                terms[stem] = None
+    for korean, aliases in _DOC_QUERY_ALIASES.items():
+        if korean in question[:4_000]:
+            for alias in aliases:
+                terms[alias] = None
+    return tuple(terms)[:24]
+
+
+def _document_excerpt(value: str, terms: tuple[str, ...]) -> str:
+    """Keep a prefix and a relevant later literal window within 400 chars.
+
+    Select only whole whitespace-bounded windows. Never splice separate pieces
+    into a command or slice a URL token at a new excerpt boundary.
+    """
+    if len(value) <= _MAX_EVIDENCE_STRING_CHARS or not terms:
+        return value
+    keyword = re.compile(
+        r"(?<![A-Za-z0-9])(?:"
+        + "|".join(re.escape(term) for term in sorted(terms, key=len, reverse=True))
+        + r")(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    )
+    prefix_end = _DOC_PREFIX_CHARS
+    while prefix_end > 0 and not value[prefix_end].isspace():
+        prefix_end -= 1
+    if prefix_end < 80:
+        return value
+    prefix = value[:prefix_end].rstrip()
+    remaining = _MAX_EVIDENCE_STRING_CHARS - len(prefix) - len(_DOC_OMISSION)
+    best: tuple[tuple[int, int, int, int], str] | None = None
+
+    def consider(anchor: re.Match[str], command: bool) -> None:
+        nonlocal best
+        if anchor.end() <= _MAX_EVIDENCE_STRING_CHARS:
+            return
+        hits = {match.group(0).casefold() for match in keyword.finditer(anchor.group(0))}
+        if not hits:
+            return
+        left = max(prefix_end + 1, anchor.start() - 36)
+        # Advance to a whole-token boundary, without losing the anchor.
+        while left < anchor.start() and not value[left - 1].isspace():
+            left += 1
+        if not value[left - 1].isspace():
+            return
+        right = min(len(value), left + remaining)
+        while right > anchor.end() and right < len(value) and not value[right].isspace():
+            right -= 1
+        if right < anchor.end() or (right < len(value) and not value[right].isspace()):
+            return
+        window = value[left:right].strip()
+        if not window or len(window) > remaining:
+            return
+        context_hits = {match.group(0).casefold() for match in keyword.finditer(window)}
+        score = (int(command), len(hits), len(context_hits), -anchor.start())
+        if best is None or score > best[0]:
+            best = (score, window)
+
+    for match in _DOC_CLI_ANCHOR.finditer(value):
+        consider(match, True)
+    if best is None:
+        for match in keyword.finditer(value):
+            consider(match, False)
+    if best is None:
+        return value
+    return prefix + _DOC_OMISSION + best[1]
+
+
 @dataclass(slots=True)
 class _EvidenceProjector:
     truncated: bool = False
+    document_terms: tuple[str, ...] = ()
 
     def project(
         self, value: Any, schema: Any, *, budget: int, depth: int = 0,
         url_field: bool = False,
+        document_content: bool = False,
+        document_results: bool = False,
+        document_row: bool = False,
     ) -> Any | None:
         """Use only declared JSON leaves; account for actual UTF-8 JSON bytes."""
         if budget <= 0 or depth > 4:
@@ -286,6 +391,8 @@ class _EvidenceProjector:
                 projected = self.project(
                     value[key], child_schema, budget=remaining, depth=depth + 1,
                     url_field=_is_url_field(key),
+                    document_results=depth == 0 and key == "results",
+                    document_content=document_row and key == "content",
                 )
                 if projected is not None:
                     result[key] = projected
@@ -304,6 +411,7 @@ class _EvidenceProjector:
                 projected = self.project(
                     raw, item_schema, budget=budget - 2, depth=depth + 1,
                     url_field=url_field,
+                    document_row=document_results,
                 )
                 if projected is None:
                     continue
@@ -329,6 +437,12 @@ class _EvidenceProjector:
                     self.truncated = True
                     return None
                 return value
+            if document_content and self.document_terms:
+                excerpt = _document_excerpt(value, self.document_terms)
+                # Do not byte-clip a selected later window into a partial token.
+                if excerpt != value and _utf8_json_size(excerpt) <= budget:
+                    self.truncated = True
+                    value = excerpt
             upper = min(len(value), _MAX_EVIDENCE_STRING_CHARS)
             # Bound the serialized string including escaping / multibyte text.
             lo, hi = 0, upper
@@ -357,8 +471,12 @@ class _EvidenceProjector:
         return None
 
 
-def _bounded_schema_evidence(value: Any, schema: Any) -> tuple[Any | None, bool]:
-    projector = _EvidenceProjector()
+def _bounded_schema_evidence(
+    value: Any, schema: Any, *, document_query: str | None = None,
+) -> tuple[Any | None, bool]:
+    projector = _EvidenceProjector(
+        document_terms=_document_query_terms(document_query) if document_query else (),
+    )
     evidence = projector.project(value, schema, budget=CHAT_EVIDENCE_MAX_BYTES)
     # Defense in depth: the composer must never get an oversize projection.
     if evidence is not None and _utf8_json_size(evidence) > CHAT_EVIDENCE_MAX_BYTES:
@@ -671,8 +789,13 @@ class AgentRunChatResultService:
         # evidence is independently schema-projected with sensitive keys omitted,
         # instead of applying audit's all-or-nothing size limit to business data.
         pets = _project_pets(sanitize_audit_value(structured))
+        document_search = (
+            execution.source_type == "AGENT_REQUEST"
+            and await self._is_document_search(step.mcp_tool_version_id)
+        )
         schema_evidence, evidence_truncated = _bounded_schema_evidence(
             _schema_validation_payload(structured), output_schema,
+            document_query=request.raw_request_text if document_search else None,
         )
 
         # Prefer the existing pet display cards. Other MCP Tool payloads are
@@ -715,6 +838,7 @@ class AgentRunChatResultService:
             truncated=evidence_truncated,
             steps=step_statuses,
             safe_evidence=schema_evidence,
+            document_search=document_search,
             result_details=(
                 _public_result_details(_schema_validation_payload(structured), output_schema)
                 if execution.source_type == "AGENT_REQUEST" else []
@@ -801,6 +925,16 @@ class AgentRunChatResultService:
         if row is None:
             return None
         return row[0] or row[1]
+
+    async def _is_document_search(self, tool_version_id: uuid.UUID | None) -> bool:
+        if tool_version_id is None:
+            return False
+        remote_name = (await self._session.execute(
+            select(MCPTool.remote_name)
+            .join(MCPToolVersion, MCPToolVersion.mcp_tool_id == MCPTool.id)
+            .where(MCPToolVersion.id == tool_version_id)
+        )).scalar_one_or_none()
+        return remote_name == "microsoft_docs_search"
 
     async def _output_schema(self, tool_version_id: uuid.UUID | None) -> Any:
         if tool_version_id is None:

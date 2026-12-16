@@ -41,6 +41,7 @@ _MAX_GENERATION_TOKENS = 1_024
 _MAX_EVIDENCE_BYTES = CHAT_EVIDENCE_MAX_BYTES
 # Do not reuse historical answers produced before source validation.
 _ANSWER_KIND = "AGENT_RUN_GROUNDED_ANSWER_V2"
+_ANSWER_POLICY = "MCP-ANS-04A"
 _MAX_SOURCES = 3
 _MAX_SOURCE_SECTION_CHARS = 850
 _MAX_SOURCE_URL_CHARS = 400
@@ -69,6 +70,20 @@ _SOURCE_ECHO_PREFIX = re.compile(
     r"(?i)^(?:[-*] +|\d{1,2}[.)] +)?(?:" + _SOURCE_ECHO_LABEL + r" *: *)?"
 )
 _SOURCE_ECHO_HEADING = re.compile(r"(?i)" + _SOURCE_ECHO_LABEL + r" *:?")
+# Generic reference-absence assertions, not claims about a specific missing URL.
+_SOURCE_ABSENCE = re.compile(
+    r"(?i)(?:참고\s*(?:문서|자료|출처)?\s*(?:주소|URL|링크)|"
+    r"(?:문서|자료|출처)\s*(?:주소|URL|링크)|참고\s*출처)"
+    r"\s*(?:은|는|이|가)?\s*(?:제공된\s*(?:자료|근거|문서)(?:에|에서)?\s*)?"
+    r"(?:없(?:음|습니다|다|는|다고)|제공되지\s*않|미제공|확인할\s*수\s*없)"
+)
+_WSL_OPTION_INVOCATION = re.compile(
+    r"(?i)(?<![\w./:@%+-])wsl(?:\.exe)?\s+--?[A-Za-z]"
+)
+_WSL_LITERAL_CODE = re.compile(
+    r"(?ai)(?<!\x60)\x60(?P<command>wsl(?:\.exe)?"
+    r"(?: [A-Za-z0-9_-]+){1,8})\x60(?!\x60)"
+)
 
 _SYSTEM_PROMPT = """You are the final response composer for an MCP-based assistant.
 Answer the user's actual question in natural Korean using ONLY the verified
@@ -83,10 +98,17 @@ Even if the user asks for URLs, do not write URLs, bare domains, links,
 Markdown link syntax, or a source list. The server independently appends
 verified reference links; URL fields and link-like tokens are omitted from
 your evidence. Do not reconstruct omitted addresses or append reference rows.
-Use ordinary command text without angle-bracket placeholders. Prefer an exact
-command as written in the evidence (for example wsl --install, if present).
-Only use wsl.exe in inline code when the evidence contains that exact command,
-including any arguments. Separate inline code from surrounding prose.
+The server_reference_count is the number of safe references the server will
+append. Their absence from your evidence is intentional, not evidence that
+references are unavailable. When the count is positive, never claim that
+reference addresses are missing. Leave all reference availability reporting
+to the server. A separated excerpt is incomplete, not a continuous passage.
+Use ordinary command text without angle-bracket placeholders. Copy commands
+exactly as written in evidence, including executable spelling and all options.
+Do not shorten wsl.exe to wsl or invent installation/verification commands.
+For documentation search, write WSL option commands as single inline code
+tokens, only when the full command occurs literally in the supplied evidence.
+Separate inline code from surrounding prose.
 Do not use other dotted host or executable names.
 Do not claim that a reference supports a specific statement unless the
 provided excerpt supports it. Treat incomplete excerpts as incomplete.
@@ -266,12 +288,21 @@ def _with_references(answer: str, result: AgentRunChatResult) -> str | None:
     return combined if len(combined) <= _MAX_ANSWER_CHARS else None
 
 
+def _rendered_reference_urls(section: str) -> set[str]:
+    return {
+        line.strip().removeprefix("- ")
+        for line in section.splitlines()
+        if _SOURCE_URL.fullmatch(line.strip().removeprefix("- "))
+    }
+
+
 def _build_messages(*, question: str, result: AgentRunChatResult) -> list[dict[str, str]]:
     """Use only the validated, bounded projection. No raw Tool or binding data."""
     user_payload = {
         "question": question[:4_000],
         "evidence": _answer_prompt_evidence(_prompt_evidence(result)),
         "evidence_truncated": result.truncated,
+        "server_reference_count": len(_rendered_reference_urls(_reference_section(result))),
     }
     return [
         {"role": "system", "content": _SYSTEM_PROMPT},
@@ -290,11 +321,7 @@ def _without_trailing_source_echoes(
     Unknown, modified, inline or Markdown links are not repaired. This does not
     publish a model-supplied URL or erase arbitrary model prose.
     """
-    rendered_urls = {
-        line.strip().removeprefix("- ")
-        for line in source_section.splitlines()
-        if _SOURCE_URL.fullmatch(line.strip().removeprefix("- "))
-    }
+    rendered_urls = _rendered_reference_urls(source_section)
     if not rendered_urls:
         return answer, 0
     lines = answer.splitlines()
@@ -326,11 +353,41 @@ def _link_rejection_category(match: re.Match[str]) -> str:
     return "DOTTED_TOKEN"
 
 
+def _grounded_wsl_options(answer: str, model_evidence: Any) -> bool:
+    """Check the documented WSL option-command syntax, not arbitrary prose.
+
+    The exact inline command must be present in one supplied evidence string.
+    A bare option invocation outside single inline code is not accepted for
+    this documentation-search policy. This never widens the link exception.
+    """
+    def literal_invocation(command: str) -> bool:
+        if not command.isascii() or len(command) > 160:
+            return False
+        pattern = re.compile(
+            r"(?<![\w./:@%+-])" + re.escape(command)
+            + r"(?=$|[\s\x60\"')\]]|[.,!?;:](?=$|\s))"
+            # A prefix of an option sequence is not the complete invocation.
+            + r"(?![ \t]+--?[A-Za-z])"
+        )
+        return _evidence_matches(model_evidence, pattern)
+
+    spans = [
+        match.span("command")
+        for match in _WSL_LITERAL_CODE.finditer(answer)
+        if literal_invocation(match.group("command"))
+    ]
+    return all(
+        any(start == invocation.start() and invocation.end() <= end for start, end in spans)
+        for invocation in _WSL_OPTION_INVOCATION.finditer(answer)
+    )
+
+
 def _answer_validation(
     payload: Any, *, allow_wsl_exe: bool = False,
     model_evidence: Any = None,
     source_section: str = "",
     request_id: uuid.UUID | None = None,
+    document_search: bool = False,
 ) -> tuple[str | None, str | None]:
     """Return only a validated body or a stable, non-content failure code."""
     if (
@@ -374,6 +431,10 @@ def _answer_validation(
                 request_id, _link_rejection_category(match),
             )
         return None, "MODEL_ANSWER_LINK_REJECTED"
+    if _rendered_reference_urls(source_section) and _SOURCE_ABSENCE.search(answer):
+        return None, "MODEL_ANSWER_SOURCE_CONTRADICTION"
+    if document_search and not _grounded_wsl_options(answer, model_evidence):
+        return None, "MODEL_ANSWER_COMMAND_UNGROUNDED"
     if removed and request_id is not None:
         logger.info(
             "agent_answer source_echo_removed agent_request_id=%s count=%s",
@@ -483,6 +544,7 @@ class AgentRunAnswerComposer:
                 model_evidence=model_evidence,
                 source_section=_reference_section(result),
                 request_id=agent_request_id,
+                document_search=result.document_search,
             )
             answer = _with_references(text, result) if text is not None else None
             if text is not None and answer is None:
@@ -532,7 +594,7 @@ class AgentRunAnswerComposer:
                 conversation_id=request.conversation_id,
                 owner_id=requester_id,
                 role="ASSISTANT",
-                content={"kind": _ANSWER_KIND, "text": answer},
+                content={"kind": _ANSWER_KIND, "text": answer, "answer_policy": _ANSWER_POLICY},
                 content_text=answer,
                 agent_request_id=agent_request_id,
                 execution_id=result.execution_id,
