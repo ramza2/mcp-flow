@@ -1254,3 +1254,177 @@ def test_document_type_alias_is_scoped_and_duplicate_fails_closed() -> None:
         structured=structured, raw_request_text=_REL02C_REQUEST,
         input_schema=_REL02C_SCHEMA, allow_literal_clause_recovery=True,
     ) is None
+
+
+# REL-06C diagnostic masked the actual OS and renamed source labels. These
+# synthetic labels exercise the observed value/provenance shapes, not raw logs.
+_REL06C_PARTIAL = [
+    {"name": "operating_system", "value": "Windows 11", "source": "USER_EXPLICIT"},
+    {"name": "feature", "value": "WSL2", "source": "USER_EXPLICIT"},
+    {"name": "query", "value": "설치 방법", "source": "USER_EXPLICIT"},
+]
+
+
+@pytest.mark.parametrize("case", [
+    "partial_query", "before_alignment", "paraphrase", "all_literal",
+    "non_wsl_product", "single_complete",
+])
+def test_complete_clause_recovery_across_label_variants(case: str) -> None:
+    import copy
+
+    from app.agent.docs_search_query import recover_complete_docs_search_clause
+
+    raw = _REL02C_REQUEST
+    entities = copy.deepcopy(_REL06C_PARTIAL)
+    expected = "Windows 11의 WSL2 설치 방법"
+    if case == "before_alignment":
+        entities[2]["name"] = "requested_procedure"
+    elif case == "paraphrase":
+        entities = copy.deepcopy(_REL02C_ENTITIES)
+    elif case == "all_literal":
+        entities = copy.deepcopy(_DOCS_ENTITIES)
+    elif case == "single_complete":
+        entities = [{"name": "query", "value": expected, "source": "USER_EXPLICIT"}]
+    elif case == "non_wsl_product":
+        raw = "Microsoft 공식 문서에서 Azure VM의 백업 설정 방법을 검색해 줘."
+        entities = [
+            {"name": "cloud_product", "value": "Azure VM", "source": "USER_EXPLICIT"},
+            {"name": "query", "value": "백업 설정 방법", "source": "USER_EXPLICIT"},
+        ]
+        expected = "Azure VM의 백업 설정 방법"
+    structured = StructuredRequestV1.model_validate(
+        _structured_dict(request_text=raw, entities=entities)
+    )
+    assert recover_complete_docs_search_clause(
+        structured=structured, raw_request_text=raw, input_schema=_REL02C_SCHEMA,
+    ) == expected
+
+
+@pytest.mark.parametrize("case", [
+    "unknown_ungrounded", "unknown_outside_clause", "sensitive_label",
+    "duplicate_label", "non_explicit", "secret_ref", "non_string",
+    "raw_sensitive", "additional_action", "ambiguous", "schema_pattern",
+    "wrong_risk", "no_risk", "raw_mismatch", "single_partial",
+])
+def test_complete_clause_label_recovery_fails_closed(case: str) -> None:
+    import copy
+
+    from app.agent.docs_search_query import recover_complete_docs_search_clause
+
+    raw = _REL02C_REQUEST
+    entities = copy.deepcopy(_REL06C_PARTIAL)
+    schema = copy.deepcopy(_REL02C_SCHEMA)
+    if case == "unknown_ungrounded":
+        entities[0]["value"] = "Windows Server"
+    elif case == "unknown_outside_clause":
+        entities[0]["value"] = "Microsoft"
+    elif case == "sensitive_label":
+        entities[0]["name"] = "api_key"
+    elif case == "duplicate_label":
+        entities[0]["name"] = "QUERY"
+    elif case == "non_explicit":
+        entities[0]["source"] = "MODEL_DERIVED"
+    elif case == "secret_ref":
+        entities[0]["source"] = "SECRET_REFERENCE"
+    elif case == "non_string":
+        entities[0]["value"] = 11
+    elif case == "raw_sensitive":
+        raw = raw.replace("설치 방법", "비밀번호 1234 설치 방법")
+    elif case == "additional_action":
+        raw += " 그리고 계정을 삭제해 줘."
+    elif case == "schema_pattern":
+        schema["properties"]["query"]["pattern"] = "^other$"
+    elif case == "single_partial":
+        entities = entities[2:]
+    data = _structured_dict(request_text=raw, entities=entities)
+    if case == "ambiguous":
+        data["ambiguities"] = ["unclear"]
+        data["needs_clarification"] = True
+    elif case == "wrong_risk":
+        data["risk_hints"] = ["IDEMPOTENT_WRITE"]
+    elif case == "no_risk":
+        data["risk_hints"] = []
+    elif case == "raw_mismatch":
+        raw += " extra"
+    assert recover_complete_docs_search_clause(
+        structured=StructuredRequestV1.model_validate(data),
+        raw_request_text=raw,
+        input_schema=schema,
+    ) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "partial", "no_binding", "complete_explicit", "confirmed", "unverified",
+    "unverified_no_binding", "different_tool", "other_grammar", "single_complete",
+    "unverified_single_partial",
+])
+async def test_rel06c_builder_complete_query_or_clarification(
+    db_session: AsyncSession, case: str,
+) -> None:
+    import copy
+
+    entities = copy.deepcopy(_REL06C_PARTIAL)
+    raw = _REL02C_REQUEST
+    remote_name = "microsoft_docs_search"
+    expected = "Windows 11의 WSL2 설치 방법"
+    provenance = ParameterProvenance.MODEL_DERIVED
+    if case == "no_binding":
+        entities[2]["name"] = "requested_procedure"
+    elif case in ("complete_explicit", "single_complete"):
+        entities[2]["value"] = expected
+        if case == "single_complete":
+            entities = entities[2:]
+        provenance = ParameterProvenance.USER_EXPLICIT
+    elif case == "unverified_single_partial":
+        entities = entities[2:]
+    elif case == "confirmed":
+        entities[2]["source"] = "CONVERSATION_CONFIRMED"
+        expected = "설치 방법"
+        provenance = ParameterProvenance.CONVERSATION_CONFIRMED
+    elif case in ("unverified", "unverified_no_binding"):
+        entities[0]["value"] = "Windows Server"
+        if case == "unverified_no_binding":
+            entities[2]["name"] = "requested_procedure"
+    elif case == "different_tool":
+        remote_name = "other_search"
+        expected = "설치 방법"
+        provenance = ParameterProvenance.USER_EXPLICIT
+    elif case == "other_grammar":
+        raw = "설치 방법을 검색해 줘."
+        entities = entities[2:]
+        expected = "설치 방법"
+        provenance = ParameterProvenance.USER_EXPLICIT
+    seeded = await _seed_building_parameters(
+        db_session, entities=entities, required=[],
+        input_schema=_REL02C_SCHEMA, remote_name=remote_name,
+        request_text=raw,
+    )
+    outcome = await ParameterBuilderService(db_session).build(
+        agent_request_id=seeded["request_id"]
+    )
+    run = await ParameterBuildRepository(db_session).get_latest_for_agent_request(
+        seeded["request_id"]
+    )
+    assert run is not None
+    if case.startswith("unverified"):
+        assert not outcome.is_complete
+        assert outcome.agent_request_status == AgentRequestStatus.WAITING_INPUT
+        assert outcome.missing_fields == ["query"]
+        assert "query" not in outcome.bindings
+        assert not run.is_complete and "query" not in run.bindings_snapshot
+        clarification = await ClarificationRequestRepository(
+            db_session
+        ).get_open_for_agent_request(seeded["request_id"])
+        assert clarification is not None
+        assert clarification.request_type == "MISSING_PARAMETER"
+        return
+    assert outcome.is_complete
+    assert outcome.agent_request_status == AgentRequestStatus.PLANNING
+    assert outcome.missing_fields == []
+    assert outcome.bindings["query"].model_dump(mode="json") == {
+        "provenance": provenance.value,
+        "binding": {"kind": "LITERAL", "value": expected},
+    }
+    assert run.is_complete
+    assert run.bindings_snapshot["query"] == outcome.bindings["query"].model_dump(mode="json")

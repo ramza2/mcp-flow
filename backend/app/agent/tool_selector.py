@@ -19,7 +19,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agent.docs_search_query import compose_docs_search_query
+from app.agent.docs_search_query import recover_complete_docs_search_clause
 from app.agent.entity_alignment import (
     EntityAlignmentResponse,
     alignment_candidates_available,
@@ -824,12 +824,10 @@ class ToolSelectorService:
         schema = row.input_schema
         if not isinstance(schema, dict) or schema.get("required", []) != []:
             return False
-        return compose_docs_search_query(
+        return recover_complete_docs_search_clause(
             structured=structured,
             raw_request_text=raw_request_text,
             input_schema=schema,
-            allow_literal_clause_recovery=True,
-            require_literal_clause=True,
         ) is not None
 
     async def _maybe_align_entities(

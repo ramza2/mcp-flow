@@ -15,6 +15,10 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.docs_search_query import compose_docs_search_query as _compose_docs_search_query
+from app.agent.docs_search_query import (
+    matches_docs_search_clause,
+    recover_complete_docs_search_clause,
+)
 from app.audit.sanitize import _is_sensitive_key
 from app.core.errors import AppError
 from app.domain.enums import (
@@ -201,12 +205,13 @@ class ParameterBuilderService:
             properties=properties,
             required=required,
         )
-        # Recover a narrowly supported documentation search query without
-        # another LLM call or a full raw-request fallback. Existing bindings win.
+        # A partial Analyzer/Alignment query is not proof that the user
+        # specified that narrow search. For the supported complete request
+        # grammar, prove the whole search object before accepting a binding.
         if (
             selected_candidate.risk_class == RiskClass.READ_ONLY.value
             and set(properties) == {"query"}
-            and not bindings
+            and (not bindings or matches_docs_search_clause(request.raw_request_text))
         ):
             tool = await self._tools.get(tool_version.mcp_tool_id)
             if (
@@ -217,33 +222,65 @@ class ParameterBuilderService:
             ):
                 policy = await self._policies.get_by_tool_id(tool.id)
                 if policy is not None and policy.risk_class == RiskClass.READ_ONLY.value:
-                    query = _compose_docs_search_query(
-                        structured=structured,
-                        raw_request_text=request.raw_request_text,
-                        input_schema=tool_version.input_schema,
-                        allow_literal_clause_recovery=True,
+                    binding = bindings.get("query")
+                    literal = binding.binding if binding is not None else None
+                    confirmed = (
+                        binding is not None
+                        and binding.provenance == ParameterProvenance.CONVERSATION_CONFIRMED
+                        and isinstance(literal, LiteralBindingValue)
+                        and isinstance(literal.value, str)
+                        and bool(literal.value.strip())
                     )
-                    if query is not None:
-                        bindings["query"] = ParameterBinding(
-                            provenance=ParameterProvenance.MODEL_DERIVED,
-                            binding=LiteralBindingValue(
-                                kind=BindingKind.LITERAL, value=query
-                            ),
+                    if not confirmed:
+                        scoped_clause = matches_docs_search_clause(request.raw_request_text)
+                        query = (
+                            recover_complete_docs_search_clause(
+                                structured=structured,
+                                raw_request_text=request.raw_request_text,
+                                input_schema=tool_version.input_schema,
+                            )
+                            if scoped_clause else _compose_docs_search_query(
+                                structured=structured,
+                                raw_request_text=request.raw_request_text,
+                                input_schema=tool_version.input_schema,
+                                allow_literal_clause_recovery=True,
+                            )
                         )
-                        missing_fields = [name for name in missing_fields if name != "query"]
-                        used_literal_clause = _compose_docs_search_query(
-                            structured=structured,
-                            raw_request_text=request.raw_request_text,
-                            input_schema=tool_version.input_schema,
-                            allow_literal_clause_recovery=True,
-                            require_literal_clause=True,
-                        ) is not None
-                        logger.info(
-                            "parameter_builder docs_query_composed agent_request_id=%s "
-                            "tool_version_id=%s entity_count=%s mode=%s",
-                            request.id, tool_version.id, len(structured.entities),
-                            "literal_clause" if used_literal_clause else "entities",
-                        )
+                        if query is not None:
+                            # The original direct value is preserved only if it
+                            # is already the complete proven literal query.
+                            exact_explicit = (
+                                binding is not None
+                                and binding.provenance == ParameterProvenance.USER_EXPLICIT
+                                and isinstance(literal, LiteralBindingValue)
+                                and literal.value == query
+                            )
+                            if not exact_explicit:
+                                bindings["query"] = ParameterBinding(
+                                    provenance=ParameterProvenance.MODEL_DERIVED,
+                                    binding=LiteralBindingValue(
+                                        kind=BindingKind.LITERAL, value=query
+                                    ),
+                                )
+                            missing_fields = [
+                                name for name in missing_fields if name != "query"
+                            ]
+                            logger.info(
+                                "parameter_builder docs_query_composed agent_request_id=%s "
+                                "tool_version_id=%s entity_count=%s mode=%s",
+                                request.id, tool_version.id, len(structured.entities),
+                                "literal_clause" if scoped_clause else "entities",
+                            )
+                        elif scoped_clause:
+                            # Fail closed rather than execute a partial search.
+                            bindings.pop("query", None)
+                            if "query" not in missing_fields:
+                                missing_fields.append("query")
+                            logger.info(
+                                "parameter_builder docs_query_unverified agent_request_id=%s "
+                                "tool_version_id=%s",
+                                request.id, tool_version.id,
+                            )
         # A schema-optional search/filter can still be essential to this
         # particular request. Never guess its value or change the Tool schema.
         guarded_field = _unresolved_single_text_input(
