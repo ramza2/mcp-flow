@@ -19,6 +19,7 @@ from app.services.agent_run_chat_result import (
     CHAT_EVIDENCE_MAX_BYTES,
     AgentRunChatResult,
     ChatDisplayItem,
+    _bounded_schema_evidence,
     _schema_declared_evidence,
 )
 
@@ -627,7 +628,124 @@ def test_rel04c_document_answer_persists_without_model_links(monkeypatch, caplog
     assert provider.generate_json.await_count == 1
     assert append.await_count == 1
     assert append.call_args.kwargs["content_text"] == response.answer_text
+    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-04A"
     model_payload = json.loads(provider.generate_json.call_args.kwargs["messages"][1]["content"])
     assert url not in json.dumps(model_payload)
     assert "source_echo_removed" in caplog.text
     assert url not in caplog.text
+
+
+def test_rel05c_late_doc_excerpt_keeps_literal_commands_and_limits() -> None:
+    from app.services.agent_run_answer_composer import _evidence_contains_command
+
+    schema = {"type": "object", "properties": {"results": {
+        "type": "array", "items": {"type": "object", "properties": {
+            "title": {"type": "string"},
+            "content": {"type": "string"},
+            "contentUrl": {"type": "string"},
+            "password": {"type": "string"},
+        }},
+    }}}
+    prefix = "한글 WSL 개발 환경 문서 " * 10 + "wsl.exe --list --verbose. "
+    content = prefix + "한글 WSL 개발 환경 문서 " * 60 + "Run wsl --install. Restart."
+    assert content.index("wsl --install") > 922
+    data = {"results": [{
+        "title": "WSL 설치", "content": content,
+        "contentUrl": "https://learn.microsoft.com/a",
+        "password": "PRIVATE_VALUE", "undeclared": "PRIVATE_VALUE",
+    }]}
+    ordinary, _ = _bounded_schema_evidence(data, schema)
+    focused, truncated = _bounded_schema_evidence(
+        data, schema, document_query="Windows 11의 WSL2 설치 방법을 알려줘",
+    )
+    assert not _evidence_contains_command(ordinary, "wsl --install")
+    assert truncated
+    excerpt = focused["results"][0]["content"]
+    assert len(excerpt) <= 400
+    head, tail = excerpt.split("\n…\n")
+    assert content.startswith(head)
+    assert tail in content
+    assert len(json.dumps(focused, ensure_ascii=False).encode("utf-8")) <= 6144
+    assert "PRIVATE_VALUE" not in str(focused)
+    assert _evidence_contains_command(focused, "wsl --install")
+    assert _evidence_contains_command(focused, "wsl.exe --list --verbose")
+    assert focused["results"][0]["contentUrl"] == data["results"][0]["contentUrl"]
+
+
+def test_document_excerpt_does_not_expand_redacted_or_unrelated_fields() -> None:
+    schema = {"type": "object", "properties": {
+        "content": {"type": "string"},
+        "results": {"type": "array", "items": {"type": "object", "properties": {
+            "content": {"type": "string"}, "description": {"type": "string"},
+        }}},
+    }}
+    long_text = "ordinary introduction " * 50 + "wsl --install"
+    value = {
+        "content": long_text,
+        "results": [{
+            "content": long_text + " [REDACTED]",
+            "description": long_text,
+        }],
+    }
+    projected, _ = _bounded_schema_evidence(
+        value, schema, document_query="WSL2 설치",
+    )
+    assert "content" not in projected["results"][0]
+    assert "wsl --install" not in str(projected)
+    assert "[REDACTED]" not in str(projected)
+
+
+def test_source_count_is_rendered_count_not_raw_url_count() -> None:
+    result = _result(evidence=[
+        {"url": "https://example.org/" + ch * 370} for ch in "abc"
+    ])
+    data = json.loads(_build_messages(question="출처 알려줘", result=result)[1]["content"])
+    assert data["server_reference_count"] == 2
+    assert "https://" not in json.dumps(data)
+    empty = _result(evidence={"description": "no source"})
+    assert json.loads(_build_messages(
+        question="출처 알려줘", result=empty,
+    )[1]["content"])["server_reference_count"] == 0
+
+
+def test_reference_absence_claim_rejected_only_with_rendered_sources() -> None:
+    result = _result(evidence={"url": "https://learn.microsoft.com/a"})
+    section = _reference_section(result)
+    for body in (
+        "설치 안내입니다. 참고 문서 주소는 제공된 자료에 없음",
+        "참고 문서 주소가 제공되지 않았습니다.",
+        "참고 출처는 없습니다.",
+    ):
+        assert _answer_validation(
+            {"answer": body}, source_section=section,
+        ) == (None, "MODEL_ANSWER_SOURCE_CONTRADICTION")
+        assert _answer_validation({"answer": body}) == (body, None)
+    body = "설치 명령이 근거에 없습니다."
+    assert _answer_validation(
+        {"answer": body}, source_section=section,
+    ) == (body, None)
+
+
+def test_document_wsl_option_commands_require_literal_inline_evidence() -> None:
+    evidence = {"content": "Run wsl --install. Use wsl.exe --list --verbose. "}
+    body = "관리자 PowerShell에서 \x60wsl --install\x60을 실행하고 " \
+        "\x60wsl.exe --list --verbose\x60로 확인합니다."
+    assert _answer_validation(
+        {"answer": body}, model_evidence=evidence, document_search=True,
+    ) == (body, None)
+    for invalid in (
+        "버전 확인: \x60wsl --list --verbose\x60",
+        "설치: \x60wsl --install -d Ubuntu\x60",
+        "설치: wsl --install",
+        "설치: \x60\x60wsl --install\x60\x60",
+    ):
+        assert _answer_validation(
+            {"answer": invalid}, model_evidence=evidence, document_search=True,
+        ) == (None, "MODEL_ANSWER_COMMAND_UNGROUNDED")
+    assert _answer_validation(
+        {"answer": "설치: \x60wsl --install\x60"},
+        model_evidence={"content": "Run wsl --install --no-distribution."},
+        document_search=True,
+    ) == (None, "MODEL_ANSWER_COMMAND_UNGROUNDED")
+    # Generic non-documentation flows retain the prior policy.
+    assert _answer_validation({"answer": "설치: wsl --install"})[1] is None

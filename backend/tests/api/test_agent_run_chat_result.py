@@ -544,7 +544,7 @@ async def test_chat_result_rejects_http_200_content_without_pets_projection(
 
 @pytest.mark.parametrize("case", [
     "ticket", "large_docs", "large_docs_fake_url", "large_docs_model_error",
-    "empty_docs", "invalid_large_docs",
+    "empty_docs", "invalid_large_docs", "docs_late_command", "docs_ungrounded_command",
     "failed_step", "failed_upstream", "oversize",
 ])
 @pytest.mark.asyncio
@@ -589,6 +589,17 @@ async def test_chat_result_composes_generic_schema_declared_tool(
         ]}
         question = "WSL2 공식 문서를 검색하고 출처를 알려줘"
         answer_text = "WSL 개발 환경 설치 안내 문서를 참고할 수 있습니다."
+        if case.startswith("docs_"):
+            question = "Windows 11의 WSL2 설치 방법을 검색하고 참고 주소를 알려줘"
+            for item in structured["results"]:
+                item["content"] = (
+                    "한글 WSL 개발 환경 문서 " * 10 + "wsl.exe --list --verbose. "
+                    + "한글 WSL 개발 환경 문서 " * 60 + "Run wsl --install. Restart."
+                )
+            answer_text = (
+                "관리자 PowerShell에서 \x60wsl --install\x60을 실행하고 "
+                "\x60wsl.exe --list --verbose\x60로 확인합니다."
+            )
         if case == "empty_docs":
             structured["results"] = []
         elif case == "invalid_large_docs":
@@ -639,7 +650,10 @@ async def test_chat_result_composes_generic_schema_declared_tool(
         tools = MCPToolRepository(session)
         tool = await tools.create_tool(
             mcp_server_id=server.id,
-            remote_name=f"getTicket.{uuid.uuid4().hex[:6]}",
+            remote_name=(
+                "microsoft_docs_search" if case.startswith("docs_")
+                else f"getTicket.{uuid.uuid4().hex[:6]}"
+            ),
             display_name="Get Ticket",
             status="ACTIVE",
         )
@@ -728,6 +742,7 @@ async def test_chat_result_composes_generic_schema_declared_tool(
     else:
         assert details == [{"ticket_id": "INC-42", "priority": "2"}]
     assert "safe_evidence" not in result.json()
+    assert "document_search" not in result.json()
     assert "DONT_SEND_UNDECLARED" not in result.text
     assert "DONT_SEND_SECRET" not in result.text
     assert "HTTP 200" not in result.text
@@ -739,6 +754,8 @@ async def test_chat_result_composes_generic_schema_declared_tool(
         model_inputs.append(json.loads(messages[-1]["content"]))
         if case == "large_docs_fake_url":
             return {"answer": "공식 출처: https://invented.example/fake"}
+        if case == "docs_ungrounded_command":
+            return {"answer": "버전 확인: `wsl --list --verbose`"}
         if case == "large_docs_model_error":
             from app.model_provider.errors import ModelProviderError
 
@@ -751,12 +768,15 @@ async def test_chat_result_composes_generic_schema_declared_tool(
     )
     assert answer.status_code == 200, answer.text
     response = answer.json()
-    fallback = case in {"large_docs_fake_url", "large_docs_model_error"}
+    fallback = case in {
+        "large_docs_fake_url", "large_docs_model_error", "docs_ungrounded_command",
+    }
     assert response["generated"] is not fallback
     if fallback:
         expected_reason = {
             "large_docs_fake_url": "MODEL_ANSWER_LINK_REJECTED",
             "large_docs_model_error": "MODEL_PROVIDER_ERROR",
+            "docs_ungrounded_command": "MODEL_ANSWER_COMMAND_UNGROUNDED",
         }[case]
         assert response["fallback_reason"] == expected_reason
         assert "자연어 답변을 생성하지 못했습니다" in response["answer_text"]
@@ -777,6 +797,10 @@ async def test_chat_result_composes_generic_schema_declared_tool(
         assert all(set(row) <= {"title", "content"} for row in rows)
         assert "https://" not in json.dumps(evidence)
         assert rows[0]["content"]
+        if case.startswith("docs_"):
+            assert "wsl --install" in rows[0]["content"]
+            assert "wsl.exe --list --verbose" in rows[0]["content"]
+            assert len(rows[0]["content"]) <= 400
         assert "https://learn.microsoft.com/docs/0" in response["answer_text"]
         assert "문장별 인용 아님" in response["answer_text"]
         assert "일부 조회 근거" in response["answer_text"]
@@ -793,6 +817,7 @@ async def test_chat_result_composes_generic_schema_declared_tool(
             row["url"] for row in details if row["title"] in evidence_titles
         ][:3]
         assert source_urls == expected_urls
+        assert model_inputs[0]["server_reference_count"] == len(source_urls)
         assert len(source_urls) == len(set(source_urls))
         assert len(response["answer_text"]) <= 2_400
         if not fallback:
