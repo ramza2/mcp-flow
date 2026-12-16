@@ -512,6 +512,8 @@ MCP-PARAM-02B: PARAM-02A의 모든 진입 조건과 entity 이름·개수·prove
 
 MCP-SEL-01A: 해당 문서 검색 전용 경로의 지원 원문 문형에서만 `document_type`을 `documentation_type`의 별칭으로 처리하고 중복 canonical 이름은 거부한다. 별칭을 사용한 경우 원문 검색 구절 증명이 없으면 기존 entity 합성으로 우회하지 않는다. 원문 구절 복구가 허용된 호출에서 전체 지원 문형이 일치하면 모든 entity가 원문에 존재하더라도 검색 대상 원문 전체를 우선 사용한다(부분 entity만 합성하여 설치/설정 의미가 누락되지 않도록 함). 기존 명시 query 바인딩 우선, 비지원 문형의 기존 literal entity 합성 및 guard는 유지한다. Selector와 Builder가 순수 query 검증 함수를 공유하되 Selector는 Parameter Build/Execution을 수행하지 않는다.
 
+MCP-PARAM-03A: 기존 문서 검색 전용 복구 조건(동일 원문, READ_ONLY, 사용자 명시 문자열 entity 2~5개, 민감정보/추가 행동/스키마 제약 검사)을 유지한다. 지원되는 전체 원문 문형에서만 임의의 안전한 entity 이름 변동 및 `query` 이름을 허용하되, 기존 허용 목록 밖의 이름은 값이 원문 검색 대상 구절의 연속 부분문자열이어야 하고 이름 중복/민감 키/비문자열/비명시 provenance는 허용하지 않는다. 이름 및 의역 값을 외부 인자로 전달하지 않는다. Selector의 기존 live 검증을 모두 만족하면 동일 순수 원문 구절 증명으로 불필요한 optional alignment를 생략한다. Builder는 기존 선택 후보/현재 VALID ToolVersion/ACTIVE Tool/ALLOW AgentGrant/무제약/live READ_ONLY ToolPolicy 조건에서 지원 문형이면 기존 query 유무와 무관하게 전체 검색 대상 구절을 증명한다. USER_EXPLICIT 전체 원문 일치 query와 기존 비공백 CONVERSATION_CONFIRMED literal은 그대로 유지한다. 단일 entity인 경우에는 기존 2~5개 복구 제한을 확대하지 않고, 안전한 전체 원문 검색 구절과 정확히 동일한 USER_EXPLICIT query 하나만 검증하여 기존 값을 보존할 수 있다. 지원 문형에서 USER_EXPLICIT 부분 query(Analyzer/Alignment 파생 포함)는 증명된 전체 원문 구절로만 보완하고 MODEL_DERIVED provenance로 저장한다. 복구 실패 시 미확인 query를 제거하고 기존 MISSING_PARAMETER/WAITING_INPUT 경로로 전환한다. 지원 문형 외 직접 query, 일반 Tool, 기존 비문형 entity 합성 및 별도 사용자 확인 의미는 변경하지 않는다. 새로운 모델 호출, 실행/권한/승인 예외, 상태/스키마 변경 없음. 실제 REL-06C의 익명화된 이름 변동과 query 축소 사례 및 이전 REL-01D/02C/03C/04C 계열 합성 회귀를 검증한다.
+
 
 ---
 

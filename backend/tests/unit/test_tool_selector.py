@@ -1777,6 +1777,9 @@ async def _seed_rel_docs_candidate(
     ("rel02c", 0.85, 0.785),
     ("rel03c", 0.50, 0.575),
     ("rel03c_cancel", 0.50, 0.575),
+    ("rel04c", 0.7375, 0.7175),
+    ("rel06c_pre_alignment", 0.85, 0.785),
+    ("rel06c_direct_query", 0.85, 0.785),
 ])
 async def test_rel_docs_selector_confirmation_builder_regression(
     db_session: AsyncSession, case: str, fit: float, expected_confidence: float,
@@ -1789,10 +1792,23 @@ async def test_rel_docs_selector_confirmation_builder_regression(
     from app.services.clarification_response import ClarificationResponseService
     from sqlalchemy import func, select
 
+    entities = _REL_DOCS_LITERAL if case.startswith("rel03c") else _REL_DOCS_PARAPHRASED
+    if case.startswith("rel06c"):
+        # The diagnostic deliberately masked unknown names. These are
+        # synthetic labels with the observed literal values and provenance.
+        entities = [
+            {"name": "operating_system", "value": "Windows 11", "source": "USER_EXPLICIT"},
+            {"name": "feature", "value": "WSL2", "source": "USER_EXPLICIT"},
+            {
+                "name": "query" if case.endswith("direct_query") else "requested_procedure",
+                "value": "설치 방법",
+                "source": "USER_EXPLICIT",
+            },
+        ]
     request_id, user_id, agent_version_id = await _seed_retrieving(
         db_session,
         request_text=_REL_DOCS_QUESTION,
-        entities=_REL_DOCS_LITERAL if case.startswith("rel03c") else _REL_DOCS_PARAPHRASED,
+        entities=entities,
     )
     candidate = await _seed_rel_docs_candidate(
         db_session, user_id, agent_version_id, case=case,
@@ -1826,6 +1842,7 @@ async def test_rel_docs_selector_confirmation_builder_regression(
     assert run.confidence == pytest.approx(expected_confidence)
     assert run.threshold_snapshot["confirmation_threshold"] == 0.60
     assert run.threshold_snapshot["auto_select_threshold"] == 0.82
+    assert not run.registry_snapshot.get("entity_alignments")
     assert ("confirmation_basis" in run.registry_snapshot) is case.startswith("rel03c")
     if case.startswith("rel03c"):
         assert run.registry_snapshot["confirmation_basis"] == "VERIFIED_READ_ONLY_LITERAL_QUERY"
