@@ -545,7 +545,7 @@ async def test_chat_result_rejects_http_200_content_without_pets_projection(
 @pytest.mark.parametrize("case", [
     "ticket", "large_docs", "large_docs_fake_url", "large_docs_model_error",
     "empty_docs", "invalid_large_docs", "docs_late_command", "docs_ungrounded_command",
-    "docs_source_absence_footer", "docs_source_contradiction",
+    "docs_source_absence_footer", "docs_source_contradiction", "docs_multi_command",
     "failed_step", "failed_upstream", "oversize",
 ])
 @pytest.mark.asyncio
@@ -601,6 +601,13 @@ async def test_chat_result_composes_generic_schema_declared_tool(
                 "관리자 PowerShell에서 \x60wsl --install\x60을 실행하고 "
                 "\x60wsl.exe --list --verbose\x60로 확인합니다."
             )
+            if case == "docs_multi_command":
+                for item in structured["results"]:
+                    item["content"] += (
+                        " WSL documentation background " * 40
+                        + "List available distributions: `wsl --list --online`."
+                    )
+                answer_text += " 배포판 목록은 `wsl --list --online`으로 확인합니다."
         if case == "empty_docs":
             structured["results"] = []
         elif case == "invalid_large_docs":
@@ -810,6 +817,8 @@ async def test_chat_result_composes_generic_schema_declared_tool(
             assert "wsl --install" in rows[0]["content"]
             assert "wsl.exe --list --verbose" in rows[0]["content"]
             assert len(rows[0]["content"]) <= 400
+        if case == "docs_multi_command":
+            assert "wsl --list --online" in rows[0]["content"]
         assert "https://learn.microsoft.com/docs/0" in response["answer_text"]
         assert "문장별 인용 아님" in response["answer_text"]
         assert "일부 조회 근거" in response["answer_text"]

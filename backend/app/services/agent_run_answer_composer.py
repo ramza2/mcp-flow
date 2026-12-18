@@ -41,7 +41,7 @@ _MAX_GENERATION_TOKENS = 1_024
 _MAX_EVIDENCE_BYTES = CHAT_EVIDENCE_MAX_BYTES
 # Do not reuse historical answers produced before source validation.
 _ANSWER_KIND = "AGENT_RUN_GROUNDED_ANSWER_V2"
-_ANSWER_POLICY = "MCP-ANS-05A"
+_ANSWER_POLICY = "MCP-ANS-06A"
 _MAX_SOURCES = 3
 _MAX_SOURCE_SECTION_CHARS = 850
 _MAX_SOURCE_URL_CHARS = 400
@@ -309,6 +309,18 @@ def _rendered_reference_urls(section: str) -> set[str]:
     }
 
 
+_DOCUMENT_COMMAND_GUIDANCE = """
+For documentation search, before including any command, check its full literal
+against a single contiguous evidence fragment; an omission marker separates
+fragments. Do not combine fragments or complete a partial command. Preserve
+the exact executable, case, option order and arguments; do not substitute,
+abbreviate or add options. If a complete relevant command is not explicitly
+present, omit that command and explain only the supported steps in Korean
+prose, identifying any missing procedural details. Do not invent an example,
+guess a command from the question, or report missing reference addresses.
+"""
+
+
 def _build_messages(*, question: str, result: AgentRunChatResult) -> list[dict[str, str]]:
     """Use only the validated, bounded projection. No raw Tool or binding data."""
     user_payload = {
@@ -318,7 +330,12 @@ def _build_messages(*, question: str, result: AgentRunChatResult) -> list[dict[s
         "server_reference_count": len(_rendered_reference_urls(_reference_section(result))),
     }
     return [
-        {"role": "system", "content": _SYSTEM_PROMPT},
+        {
+            "role": "system",
+            "content": _SYSTEM_PROMPT + (
+                _DOCUMENT_COMMAND_GUIDANCE if result.document_search else ""
+            ),
+        },
         {
             "role": "user",
             "content": json.dumps(user_payload, ensure_ascii=False, separators=(",", ":")),

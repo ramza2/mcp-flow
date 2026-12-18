@@ -12,6 +12,7 @@ import json
 import math
 import re
 import uuid
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -37,11 +38,12 @@ CHAT_RESULT_MAX_SOURCE_BYTES = 256_000
 _MAX_EVIDENCE_STRING_CHARS = 400
 # Query-guided excerpt selection is restricted to the known docs-search output.
 _DOC_PREFIX_CHARS = 250
+_DOC_MAX_COMMAND_WINDOWS = 3
 _DOC_OMISSION = "\n…\n"
 _DOC_QUERY_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_-]{1,39}|[가-힣]{2,20}")
 _DOC_CLI_ANCHOR = re.compile(
     r"(?<![\w./:@%+-])[A-Za-z][A-Za-z0-9_-]{0,31}(?:\.exe)?"
-    r"(?:[ \t]+--?[A-Za-z][A-Za-z0-9_-]*){1,8}"
+    r"(?:[ \t]+--?[A-Za-z][A-Za-z0-9_-]*)+"
 )
 _DOC_STOP_WORDS = frozenset({
     "microsoft", "official", "documentation", "document", "docs", "search",
@@ -277,63 +279,173 @@ def _document_query_terms(question: str) -> tuple[str, ...]:
     return tuple(terms)[:24]
 
 
-def _document_excerpt(value: str, terms: tuple[str, ...]) -> str:
-    """Keep a prefix and a relevant later literal window within 400 chars.
+def _document_excerpt(value: str, terms: tuple[str, ...], *, budget: int) -> str | None:
+    """Select bounded literal document spans, prioritizing distinct CLI anchors.
 
-    Select only whole whitespace-bounded windows. Never splice separate pieces
-    into a command or slice a URL token at a new excerpt boundary.
+    A command anchor is a lexical selection hint, not an authorization or
+    validation of shell syntax. Never join disjoint source spans directly.
     """
-    if len(value) <= _MAX_EVIDENCE_STRING_CHARS or not terms:
-        return value
-    keyword = re.compile(
-        r"(?<![A-Za-z0-9])(?:"
-        + "|".join(re.escape(term) for term in sorted(terms, key=len, reverse=True))
-        + r")(?![A-Za-z0-9])",
-        re.IGNORECASE,
-    )
-    prefix_end = _DOC_PREFIX_CHARS
-    while prefix_end > 0 and not value[prefix_end].isspace():
-        prefix_end -= 1
-    if prefix_end < 80:
-        return value
-    prefix = value[:prefix_end].rstrip()
-    remaining = _MAX_EVIDENCE_STRING_CHARS - len(prefix) - len(_DOC_OMISSION)
-    best: tuple[tuple[int, int, int, int], str] | None = None
+    def fits(text: str) -> bool:
+        return len(text) <= _MAX_EVIDENCE_STRING_CHARS and _utf8_json_size(text) <= budget
 
-    def consider(anchor: re.Match[str], command: bool) -> None:
-        nonlocal best
-        if anchor.end() <= _MAX_EVIDENCE_STRING_CHARS:
-            return
-        hits = {match.group(0).casefold() for match in keyword.finditer(anchor.group(0))}
-        if not hits:
-            return
-        left = max(prefix_end + 1, anchor.start() - 36)
-        # Advance to a whole-token boundary, without losing the anchor.
-        while left < anchor.start() and not value[left - 1].isspace():
-            left += 1
-        if not value[left - 1].isspace():
-            return
-        right = min(len(value), left + remaining)
-        while right > anchor.end() and right < len(value) and not value[right].isspace():
-            right -= 1
-        if right < anchor.end() or (right < len(value) and not value[right].isspace()):
-            return
-        window = value[left:right].strip()
-        if not window or len(window) > remaining:
-            return
-        context_hits = {match.group(0).casefold() for match in keyword.finditer(window)}
-        score = (int(command), len(hits), len(context_hits), -anchor.start())
-        if best is None or score > best[0]:
-            best = (score, window)
+    if fits(value):
+        return value
 
+    tokens = list(re.finditer(r"\S+", value))
+    if not tokens:
+        return None
+    starts = [token.start() for token in tokens]
+    ends = [token.end() for token in tokens]
+    # Token-index ranges (inclusive start, exclusive end). Protect whole
+    # recognized option sequences, including the final non-whitespace token.
+    # For inline code, protect the entire literal rather than a CLI prefix.
+    inline_code = list(re.finditer(r"`[^`\r\n]+`", value))
+
+    def token_range(start: int, end: int) -> tuple[int, int]:
+        return bisect_right(ends, start), bisect_left(starts, end)
+
+    commands: list[tuple[re.Match[str], tuple[int, int], str]] = []
+    command_ranges: list[tuple[int, int]] = []
+    code_starts = [match.start() for match in inline_code]
     for match in _DOC_CLI_ANCHOR.finditer(value):
-        consider(match, True)
-    if best is None:
-        for match in keyword.finditer(value):
-            consider(match, False)
-    if best is None:
-        return value
-    return prefix + _DOC_OMISSION + best[1]
+        start, end = match.span()
+        code_index = bisect_right(code_starts, start) - 1
+        if code_index >= 0 and inline_code[code_index].end() >= end:
+            start, end = inline_code[code_index].span()
+        else:
+            # Do not split at a subsequent option, or immediately before a
+            # possible option value. Punctuation alone can close a command.
+            _, right = token_range(start, end)
+            if (
+                right and right < len(tokens)
+                and not tokens[right - 1].group().endswith(
+                    (".", ",", ";", ":", "!", "?", "`", ")", "]"),
+                )
+                and all(ch in " \t" for ch in value[ends[right - 1]:starts[right]])
+            ):
+                end = ends[right]
+        span = token_range(start, end)
+        command_ranges.append(span)
+        # Oversize cores cannot be projected. Keep only their boundary
+        # protection, not a repeated copy of a potentially large inline literal.
+        if ends[span[1] - 1] - starts[span[0]] > _MAX_EVIDENCE_STRING_CHARS:
+            continue
+        # Distinct argument values (e.g. two inline commands with different
+        # distributions) must not collapse just because their options match.
+        key = value[start:end].strip("`.,;:!?")
+        commands.append((match, span, key))
+
+    # In addition to the CLI anchors, protect inline-code spans at every
+    # excerpt boundary. Merge overlapping (not merely adjacent) ranges.
+    protected: list[tuple[int, int]] = []
+    for left, right in sorted(
+        command_ranges + [token_range(*match.span()) for match in inline_code],
+    ):
+        if protected and left < protected[-1][1]:
+            protected[-1] = (protected[-1][0], max(protected[-1][1], right))
+        else:
+            protected.append((left, right))
+    protected_starts = [left for left, _ in protected]
+
+    def containing(cut: int) -> tuple[int, int] | None:
+        index = bisect_left(protected_starts, cut) - 1
+        if index >= 0 and cut < protected[index][1]:
+            return protected[index]
+        return None
+
+    def expand(left: int, right: int) -> tuple[int, int]:
+        left_span, right_span = containing(left), containing(right)
+        return (left_span[0] if left_span else left, right_span[1] if right_span else right)
+
+    def span_fits(span: tuple[int, int]) -> bool:
+        left, right = span
+        return ends[right - 1] - starts[left] <= _MAX_EVIDENCE_STRING_CHARS
+
+    def render(spans: list[tuple[int, int]]) -> str:
+        merged: list[tuple[int, int]] = []
+        for left, right in sorted(spans):
+            if left >= right:
+                continue
+            if merged and left <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], right))
+            else:
+                merged.append((left, right))
+        return _DOC_OMISSION.join(value[starts[lo]:ends[hi - 1]] for lo, hi in merged)
+
+    # Whole-token prefix, reserving room for late evidence even when the
+    # remaining serialized byte budget is smaller than the character cap.
+    prefix_right = bisect_right(ends, _DOC_PREFIX_CHARS)
+    prefix_byte_budget = max(2, (budget - 2) * 2 // 3 + 2)
+    while prefix_right:
+        span = containing(prefix_right)
+        if span:
+            prefix_right = span[0]
+            continue
+        if _utf8_json_size(render([(0, prefix_right)])) <= prefix_byte_budget:
+            break
+        prefix_right -= 1
+    spans = [(0, prefix_right)] if prefix_right else []
+
+    if terms:
+        keyword = re.compile(
+            r"(?<![A-Za-z0-9])(?:"
+            + "|".join(re.escape(term) for term in sorted(terms, key=len, reverse=True))
+            + r")(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        )
+
+        def hits(text: str) -> int:
+            return len({match.group(0).casefold() for match in keyword.finditer(text)})
+
+        candidates = [
+            (score, match.start(), expand(*span), key)
+            for match, span, key in commands if (score := hits(match.group()))
+        ]
+        candidates.sort(key=lambda item: (-item[0], item[1]))
+        seen = {key for _, (_, right), key in commands if right <= prefix_right}
+        selected: list[tuple[int, int]] = []
+        for _, _, span, key in candidates:
+            if len(selected) >= _DOC_MAX_COMMAND_WINDOWS:
+                break
+            if key in seen:
+                continue
+            if span_fits(span) and fits(render([*spans, span])):
+                spans.append(span)
+                selected.append(span)
+                seen.add(key)
+
+        if not selected:
+            # Preserve the existing lexical fallback for documents without a
+            # fitting related CLI anchor. One literal keyword window only.
+            for match in keyword.finditer(value, _MAX_EVIDENCE_STRING_CHARS):
+                span = expand(*token_range(*match.span()))
+                if span_fits(span) and fits(render([*spans, span])):
+                    spans.append(span)
+                    selected.append(span)
+                    break
+
+        # First reserve literal command cores, then add nearby context if it
+        # fits. Context cannot displace another already selected command.
+        for left, right in selected:
+            context_left = bisect_left(starts, max(0, starts[left] - 36))
+            context_right = bisect_right(ends, ends[right - 1] + 36)
+            for context in (expand(context_left, right), expand(left, context_right)):
+                if span_fits(context) and fits(render([*spans, context])):
+                    spans.append(context)
+
+    if len(spans) <= 1 and not (spans and spans[0][0] > 0):
+        # No later excerpt: keep the longest safe whole-token prefix.
+        right = bisect_right(ends, _MAX_EVIDENCE_STRING_CHARS)
+        while right:
+            span = containing(right)
+            if span:
+                right = span[0]
+                continue
+            if fits(render([(0, right)])):
+                return render([(0, right)])
+            right -= 1
+    excerpt = render(spans)
+    return excerpt or None
 
 
 @dataclass(slots=True)
@@ -438,11 +550,12 @@ class _EvidenceProjector:
                     return None
                 return value
             if document_content and self.document_terms:
-                excerpt = _document_excerpt(value, self.document_terms)
-                # Do not byte-clip a selected later window into a partial token.
-                if excerpt != value and _utf8_json_size(excerpt) <= budget:
+                excerpt = _document_excerpt(value, self.document_terms, budget=budget)
+                # The document projection has already applied both limits.
+                # Never run the generic character clipping on a literal window.
+                if excerpt != value:
                     self.truncated = True
-                    value = excerpt
+                return excerpt
             upper = min(len(value), _MAX_EVIDENCE_STRING_CHARS)
             # Bound the serialized string including escaping / multibyte text.
             lo, hi = 0, upper
