@@ -1024,3 +1024,77 @@ def test_oversize_inline_literal_is_not_projected_as_partial_commands() -> None:
     assert "wsl --different" not in excerpt
     assert "`wsl --install`" in excerpt
     assert len(excerpt) <= 400
+
+
+def test_rel09a_rank_six_command_reaches_model_without_allowing_guesses() -> None:
+    from dataclasses import replace
+
+    from app.services.agent_run_chat_result import _utf8_json_size
+
+    # REL-09A-R2 shape: two duplicate rows, six anchors, three windows.
+    filler = "documentation background " * 30
+    commands = (
+        "wsl --install", "wsl --install -d Alpha", "wsl --install -d Beta",
+        "wsl --install -d Gamma", "wsl --install", "wsl --list --online",
+    )
+    content = filler + filler.join(f"Run `{cmd}`. " for cmd in commands)
+    schema = {"type": "object", "properties": {"results": {
+        "type": "array", "items": {
+            "type": "object", "properties": {"content": {"type": "string"}},
+        },
+    }}}
+    rows = [{"content": content, "secret": "wsl --private"} for _ in range(2)]
+    question = "Windows 11의 WSL2 설치 방법"
+    safe, truncated = _bounded_schema_evidence({"results": rows}, schema, document_query=question)
+    assert truncated and _utf8_json_size(safe) <= CHAT_EVIDENCE_MAX_BYTES
+    assert len(safe["results"]) == 2
+    for row in safe["results"]:
+        excerpt = row["content"]
+        assert len(excerpt) <= 400
+        assert excerpt.count("`wsl --install`") == 1
+        assert "`wsl --list --online`" in excerpt
+        assert "secret" not in row
+        cursor = 0
+        for fragment in excerpt.split("\n…\n"):
+            cursor = content.index(fragment, cursor) + len(fragment)
+    result = replace(_result(evidence=safe), truncated=True, document_search=True)
+    model = json.loads(_build_messages(question=question, result=result)[1]["content"])["evidence"]
+    body = "목록: `wsl --list --online`."
+    assert _answer_validation(
+        {"answer": body}, document_search=True, model_evidence=model,
+    ) == (body, None)
+    for cmd in ("wsl --list", "wsl --list --offline", "wsl --private"):
+        assert _answer_validation(
+            {"answer": f"목록: `{cmd}`."}, document_search=True, model_evidence=model,
+        ) == (None, "MODEL_ANSWER_COMMAND_UNGROUNDED")
+
+
+def test_document_excerpt_prefers_new_options_over_repeated_argument_variants() -> None:
+    from app.services.agent_run_chat_result import _document_excerpt
+
+    filler = "manual background " * 40
+    content = "`client --fetch A`. " + filler + filler.join(
+        f"Run `client --fetch {arg}`. " for arg in ("B", "C", "D")
+    ) + filler + "`client --inspect`. " + filler + "`client --verify`."
+    excerpt = _document_excerpt(content, ("client", "fetch"), budget=6144)
+    assert excerpt is not None
+    assert "`client --fetch A`" in excerpt and "`client --fetch B`" in excerpt
+    assert "`client --inspect`" in excerpt and "`client --verify`" in excerpt
+    assert "`client --fetch C`" not in excerpt
+    assert excerpt == _document_excerpt(content, ("client", "fetch"), budget=6144)
+
+
+def test_document_excerpt_prefers_unseen_secondary_option_and_skips_unfit_core() -> None:
+    from app.services.agent_run_chat_result import _document_excerpt, _utf8_json_size
+
+    filler = "manual background " * 40
+    commands = (
+        "client --fetch A", "client --fetch B", "client --fetch C",
+        "client --fetch --remote", "client --inspect " + "x" * 300, "client --verify",
+    )
+    content = filler + filler.join(f"Run `{cmd}`. " for cmd in commands)
+    excerpt = _document_excerpt(content, ("client", "fetch"), budget=360)
+    assert excerpt is not None and _utf8_json_size(excerpt) <= 360
+    assert "`client --fetch A`" in excerpt
+    assert "`client --fetch --remote`" in excerpt and "`client --verify`" in excerpt
+    assert "client --inspect" not in excerpt
