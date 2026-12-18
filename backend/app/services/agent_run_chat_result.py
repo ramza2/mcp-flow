@@ -397,22 +397,51 @@ def _document_excerpt(value: str, terms: tuple[str, ...], *, budget: int) -> str
         def hits(text: str) -> int:
             return len({match.group(0).casefold() for match in keyword.finditer(text)})
 
-        candidates = [
-            (score, match.start(), expand(*span), key)
-            for match, span, key in commands if (score := hits(match.group()))
-        ]
-        candidates.sort(key=lambda item: (-item[0], item[1]))
-        seen = {key for _, (_, right), key in commands if right <= prefix_right}
-        selected: list[tuple[int, int]] = []
-        for _, _, span, key in candidates:
-            if len(selected) >= _DOC_MAX_COMMAND_WINDOWS:
-                break
-            if key in seen:
+        # Rank only whole protected spans. Identity remains the original
+        # literal (including arguments); option coverage is a selection hint.
+        seen: set[str] = set()
+        covered: set[tuple[str, str]] = set()
+
+        def novelty(flags: tuple[tuple[str, str], ...]) -> int:
+            if flags[0] not in covered:
+                return 0
+            if any(flag not in covered for flag in flags[1:]):
+                return 1
+            return 2
+
+        candidates = []
+        for match, span, key in commands:
+            executable, *options = match.group().split()
+            flags = tuple((executable, option) for option in options)
+            if span[1] <= prefix_right:
+                seen.add(key)
+                covered.update(flags)
                 continue
-            if span_fits(span) and fits(render([*spans, span])):
+            score = hits(match.group())
+            if score:
+                candidates.append((score, match.start(), expand(*span), key, flags))
+
+        # Keep the best query match first. Then prefer a new primary
+        # option, followed by an unseen secondary option, before spending
+        # another window on argument variants. Recompute after each pick.
+        selected: list[tuple[int, int]] = []
+        for _ in range(_DOC_MAX_COMMAND_WINDOWS):
+            ranked = sorted(
+                candidates,
+                key=lambda item: (novelty(item[4]), -item[0], item[1]),
+            )
+            for _, _, span, key, flags in ranked:
+                if key in seen or span in selected or not span_fits(span):
+                    continue
+                if not fits(render([*spans, span])):
+                    continue
                 spans.append(span)
                 selected.append(span)
                 seen.add(key)
+                covered.update(flags)
+                break
+            else:
+                break
 
         if not selected:
             # Preserve the existing lexical fallback for documents without a
