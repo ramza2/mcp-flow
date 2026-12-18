@@ -545,6 +545,7 @@ async def test_chat_result_rejects_http_200_content_without_pets_projection(
 @pytest.mark.parametrize("case", [
     "ticket", "large_docs", "large_docs_fake_url", "large_docs_model_error",
     "empty_docs", "invalid_large_docs", "docs_late_command", "docs_ungrounded_command",
+    "docs_source_absence_footer", "docs_source_contradiction",
     "failed_step", "failed_upstream", "oversize",
 ])
 @pytest.mark.asyncio
@@ -756,6 +757,10 @@ async def test_chat_result_composes_generic_schema_declared_tool(
             return {"answer": "공식 출처: https://invented.example/fake"}
         if case == "docs_ungrounded_command":
             return {"answer": "버전 확인: `wsl --list --verbose`"}
+        if case == "docs_source_absence_footer":
+            return {"answer": answer_text + "\n\n참고 문서 주소가 제공되지 않았습니다."}
+        if case == "docs_source_contradiction":
+            return {"answer": answer_text + " 참고 문서 주소가 제공되지 않았습니다."}
         if case == "large_docs_model_error":
             from app.model_provider.errors import ModelProviderError
 
@@ -770,6 +775,7 @@ async def test_chat_result_composes_generic_schema_declared_tool(
     response = answer.json()
     fallback = case in {
         "large_docs_fake_url", "large_docs_model_error", "docs_ungrounded_command",
+        "docs_source_contradiction",
     }
     assert response["generated"] is not fallback
     if fallback:
@@ -777,6 +783,7 @@ async def test_chat_result_composes_generic_schema_declared_tool(
             "large_docs_fake_url": "MODEL_ANSWER_LINK_REJECTED",
             "large_docs_model_error": "MODEL_PROVIDER_ERROR",
             "docs_ungrounded_command": "MODEL_ANSWER_COMMAND_UNGROUNDED",
+            "docs_source_contradiction": "MODEL_ANSWER_SOURCE_CONTRADICTION",
         }[case]
         assert response["fallback_reason"] == expected_reason
         assert "자연어 답변을 생성하지 못했습니다" in response["answer_text"]
@@ -784,6 +791,8 @@ async def test_chat_result_composes_generic_schema_declared_tool(
     elif large_docs:
         assert response["answer_text"].startswith(answer_text)
         assert response["fallback_reason"] is None
+        if case == "docs_source_absence_footer":
+            assert "참고 문서 주소가 제공되지 않았습니다." not in response["answer_text"]
     else:
         assert response["answer_text"] == answer_text
         assert response["fallback_reason"] is None
