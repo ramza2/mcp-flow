@@ -628,7 +628,7 @@ def test_rel04c_document_answer_persists_without_model_links(monkeypatch, caplog
     assert provider.generate_json.await_count == 1
     assert append.await_count == 1
     assert append.call_args.kwargs["content_text"] == response.answer_text
-    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-05A"
+    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-06A"
     model_payload = json.loads(provider.generate_json.call_args.kwargs["messages"][1]["content"])
     assert url not in json.dumps(model_payload)
     assert "source_echo_removed" in caplog.text
@@ -811,7 +811,7 @@ def test_rel07c_footer_repair_persists_and_reuses_answer_without_retry(monkeypat
     assert response.answer_text.startswith(body + "\n\n")
     assert response.answer_text.count(url) == 1 and footer not in response.answer_text
     assert append.await_count == 1
-    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-05A"
+    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-06A"
     assert append.call_args.kwargs["content_text"] == response.answer_text
     cached.return_value = SimpleNamespace(content_text=response.answer_text)
     replay = asyncio.run(composer.compose_for_owner(
@@ -900,3 +900,127 @@ def test_document_wsl_option_commands_require_literal_inline_evidence() -> None:
     ) == (None, "MODEL_ANSWER_COMMAND_UNGROUNDED")
     # Generic non-documentation flows retain the prior policy.
     assert _answer_validation({"answer": "설치: wsl --install"})[1] is None
+
+
+def test_rel08d_multiple_distinct_late_commands_are_literal_model_evidence() -> None:
+    from dataclasses import replace
+
+    from app.services.agent_run_chat_result import _document_excerpt, _document_query_terms
+
+    # Synthetic regression: R1 found the online-list command in stored
+    # evidence, but not in the projection. The rejected model body was not retained.
+    content = (
+        "한글 WSL 개발 환경 문서 " * 10 + "wsl.exe --list --verbose. "
+        + "WSL documentation background " * 40 + "Run `wsl --install`. "
+        + "WSL documentation background " * 40 + "List available distributions: "
+        + "`wsl --list --online`. "
+        + "WSL documentation background " * 40 + "Repeat `wsl --install`."
+    )
+    question = "Windows 11의 WSL2 설치 방법을 알려줘"
+    terms = _document_query_terms(question)
+    excerpt = _document_excerpt(content, terms, budget=6144)
+    assert excerpt is not None
+    assert len(excerpt) <= 400
+    assert excerpt.count("wsl --install") == 1
+    cursor = 0
+    for fragment in excerpt.split("\n…\n"):
+        cursor = content.index(fragment, cursor) + len(fragment)
+    assert "wsl --list --online" in excerpt
+    assert "wsl.exe --list --verbose" in excerpt
+    result = replace(_result(evidence={"content": excerpt}), document_search=True)
+    messages = _build_messages(question=question, result=result)
+    evidence = json.loads(messages[1]["content"])["evidence"]
+    body = (
+        "설치: `wsl --install`. 배포판 목록: `wsl --list --online`. "
+        "확인: `wsl.exe --list --verbose`."
+    )
+    assert _answer_validation(
+        {"answer": body}, document_search=True, model_evidence=evidence,
+    ) == (body, None)
+    for invalid in (
+        "목록: `wsl --list --offline`.",
+        "목록: `wsl --list`.",
+        "설치: `wsl --install --no-distribution`.",
+        "확인: `wsl --list --verbose`.",
+    ):
+        assert _answer_validation(
+            {"answer": invalid}, document_search=True, model_evidence=evidence,
+        ) == (None, "MODEL_ANSWER_COMMAND_UNGROUNDED")
+    assert "single contiguous evidence fragment" in messages[0]["content"]
+    assert "omit that command" in messages[0]["content"]
+    generic = _build_messages(question=question, result=replace(result, document_search=False))
+    assert "single contiguous evidence fragment" not in generic[0]["content"]
+
+
+def test_document_excerpt_never_byte_clips_inline_command_or_url() -> None:
+    from app.services.agent_run_chat_result import _EvidenceProjector, _utf8_json_size
+
+    content = (
+        "한글 설명 " * 35
+        + "`wsl --install --no-distribution`. "
+        + "https://learn.microsoft.com/" + "long-path-" * 50
+        + " 배포판 목록 `wsl --list --online`."
+    )
+    terms = ("wsl", "install", "list")
+    for budget in (20, 35, 45, 60, 100, 240, 400, 6144):
+        projector = _EvidenceProjector(document_terms=terms)
+        excerpt = projector.project(
+            content, {"type": "string"}, budget=budget, document_content=True,
+        )
+        assert projector.truncated
+        if excerpt is None:
+            continue
+        assert _utf8_json_size(excerpt) <= budget
+        assert len(excerpt) <= 400
+        assert "https://" not in excerpt
+        if "wsl --install" in excerpt:
+            assert "`wsl --install --no-distribution`." in excerpt
+        if "wsl --list" in excerpt:
+            assert "`wsl --list --online`." in excerpt
+        for fragment in excerpt.split("\n…\n"):
+            assert fragment in content
+
+
+def test_document_excerpt_does_not_cut_option_sequence_at_prefix_boundary() -> None:
+    from app.services.agent_run_chat_result import _document_excerpt
+
+    content = "x " * 120 + "wsl --list --online. " + "background " * 100
+    excerpt = _document_excerpt(content, ("wsl",), budget=6144)
+    assert excerpt is not None
+    assert "wsl --list --online." in excerpt
+    assert _answer_validation(
+        {"answer": "목록: `wsl --list`."}, document_search=True,
+        model_evidence={"content": excerpt},
+    ) == (None, "MODEL_ANSWER_COMMAND_UNGROUNDED")
+
+
+def test_document_excerpt_distinguishes_argument_variants_and_protects_long_option_runs() -> None:
+    from app.services.agent_run_chat_result import _document_excerpt
+
+    filler = "document background " * 35
+    content = filler + "Run `wsl -d Ubuntu`. " + filler + "Run `wsl -d Debian`."
+    excerpt = _document_excerpt(content, ("wsl",), budget=6144)
+    assert excerpt is not None
+    assert "`wsl -d Ubuntu`" in excerpt and "`wsl -d Debian`" in excerpt
+    command = "wsl" + "".join(f" --option{i}" for i in range(12))
+    # A recognized long option sequence must not masquerade as a shorter
+    # command because a projection boundary cuts through its options.
+    long_content = "x " * 110 + command + ". " + filler
+    for budget in (70, 180, 6144):
+        excerpt = _document_excerpt(long_content, ("wsl",), budget=budget)
+        assert excerpt is None or "wsl" not in excerpt or command in excerpt
+
+
+def test_oversize_inline_literal_is_not_projected_as_partial_commands() -> None:
+    from app.services.agent_run_chat_result import _document_excerpt
+
+    content = (
+        "WSL documentation. " * 16
+        + "`" + "wsl --different " * 4000 + "`. "
+        + "Run `wsl --install`."
+    )
+    excerpt = _document_excerpt(content, ("wsl", "install"), budget=6144)
+    assert excerpt is not None
+    assert "wsl --different" not in excerpt
+    assert "`wsl --install`" in excerpt
+    assert len(excerpt) <= 400
