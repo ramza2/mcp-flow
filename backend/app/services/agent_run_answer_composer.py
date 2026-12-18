@@ -41,7 +41,7 @@ _MAX_GENERATION_TOKENS = 1_024
 _MAX_EVIDENCE_BYTES = CHAT_EVIDENCE_MAX_BYTES
 # Do not reuse historical answers produced before source validation.
 _ANSWER_KIND = "AGENT_RUN_GROUNDED_ANSWER_V2"
-_ANSWER_POLICY = "MCP-ANS-04A"
+_ANSWER_POLICY = "MCP-ANS-05A"
 _MAX_SOURCES = 3
 _MAX_SOURCE_SECTION_CHARS = 850
 _MAX_SOURCE_URL_CHARS = 400
@@ -77,6 +77,14 @@ _SOURCE_ABSENCE = re.compile(
     r"\s*(?:은|는|이|가)?\s*(?:제공된\s*(?:자료|근거|문서)(?:에|에서)?\s*)?"
     r"(?:없(?:음|습니다|다|는|다고)|제공되지\s*않|미제공|확인할\s*수\s*없)"
 )
+# Repair only a complete, generic, plain-text footer. The broader
+# _SOURCE_ABSENCE rejection rule is deliberately unchanged.
+_SOURCE_ABSENCE_FOOTER = re.compile(
+    r"(?:참고 출처|참고 (?:문서 |자료 |출처 )?(?:주소|링크|URL)|"
+    r"(?:문서|자료|출처) (?:주소|링크|URL))"
+    r"(?:은|는|이|가) (?:제공된 (?:자료|근거|문서)(?:에|에서) )?"
+    r"(?:없습니다|제공되지 않았습니다|확인할 수 없습니다)\."
+)
 _WSL_OPTION_INVOCATION = re.compile(
     r"(?i)(?<![\w./:@%+-])wsl(?:\.exe)?\s+--?[A-Za-z]"
 )
@@ -101,8 +109,13 @@ your evidence. Do not reconstruct omitted addresses or append reference rows.
 The server_reference_count is the number of safe references the server will
 append. Their absence from your evidence is intentional, not evidence that
 references are unavailable. When the count is positive, never claim that
-reference addresses are missing. Leave all reference availability reporting
-to the server. A separated excerpt is incomplete, not a continuous passage.
+reference addresses are missing. If the user asks for reference addresses
+and the count is positive, answer the substantive question only; the server
+will supply the addresses after your answer. Do not add a separate notice
+about absent addresses, even if no URL appears in the evidence.
+Leave reference availability reporting to the server. Missing facts needed
+to answer the question must still be identified honestly.
+A separated excerpt is incomplete, not a continuous passage.
 Use ordinary command text without angle-bracket placeholders. Copy commands
 exactly as written in evidence, including executable spelling and all options.
 Do not shorten wsl.exe to wsl or invent installation/verification commands.
@@ -343,6 +356,31 @@ def _without_trailing_source_echoes(
     return "\n".join(lines).strip(), removed
 
 
+def _without_source_absence_footer(answer: str) -> tuple[str, bool]:
+    """Remove one exact generic footer, never inline or qualified claims.
+
+    Called only after original shape/size/content/link checks and when the
+    server has actual rendered references. A blank paragraph boundary and a
+    preceding completed sentence avoid stripping a heading, list item,
+    quotation, incomplete sentence or the only answer. Fail closed on fenced
+    content and any residual source contradiction.
+    """
+    body, separator, footer = answer.rpartition("\n\n")
+    body = body.rstrip()
+    if (
+        not separator
+        or not _SOURCE_ABSENCE_FOOTER.fullmatch(footer)
+        or not body.endswith((".", "!", "?", "。", "！", "？"))
+        or not any(ch.isalnum() for ch in body)
+        or "```" in body
+        or "~~~" in body
+        or body.count("\x60") % 2
+        or _SOURCE_ABSENCE.search(body)
+    ):
+        return answer, False
+    return body, True
+
+
 def _link_rejection_category(match: re.Match[str]) -> str:
     """Classify the rejected shape without retaining its content."""
     token = match.group(0)
@@ -431,8 +469,11 @@ def _answer_validation(
                 request_id, _link_rejection_category(match),
             )
         return None, "MODEL_ANSWER_LINK_REJECTED"
+    absence_removed = False
     if _rendered_reference_urls(source_section) and _SOURCE_ABSENCE.search(answer):
-        return None, "MODEL_ANSWER_SOURCE_CONTRADICTION"
+        answer, absence_removed = _without_source_absence_footer(answer)
+        if _SOURCE_ABSENCE.search(answer):
+            return None, "MODEL_ANSWER_SOURCE_CONTRADICTION"
     if document_search and not _grounded_wsl_options(answer, model_evidence):
         return None, "MODEL_ANSWER_COMMAND_UNGROUNDED"
     if removed and request_id is not None:
@@ -440,6 +481,8 @@ def _answer_validation(
             "agent_answer source_echo_removed agent_request_id=%s count=%s",
             request_id, removed,
         )
+    if absence_removed and request_id is not None:
+        logger.info("agent_answer source_absence_footer_removed agent_request_id=%s", request_id)
     return answer, None
 
 

@@ -628,7 +628,7 @@ def test_rel04c_document_answer_persists_without_model_links(monkeypatch, caplog
     assert provider.generate_json.await_count == 1
     assert append.await_count == 1
     assert append.call_args.kwargs["content_text"] == response.answer_text
-    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-04A"
+    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-05A"
     model_payload = json.loads(provider.generate_json.call_args.kwargs["messages"][1]["content"])
     assert url not in json.dumps(model_payload)
     assert "source_echo_removed" in caplog.text
@@ -723,6 +723,157 @@ def test_reference_absence_claim_rejected_only_with_rendered_sources() -> None:
     body = "설치 명령이 근거에 없습니다."
     assert _answer_validation(
         {"answer": body}, source_section=section,
+    ) == (body, None)
+
+
+def test_source_absence_footer_repair_only_with_rendered_references(caplog) -> None:
+    import logging
+
+    result = _result(evidence={"url": "https://learn.microsoft.com/a"})
+    section = _reference_section(result)
+    body = "설치 명령이 근거에 없습니다. 실제 제공된 절차만 안내합니다."
+    request_id = uuid.uuid4()
+    footers = (
+        "참고 출처는 없습니다.",
+        "참고 문서 주소가 제공되지 않았습니다.",
+        "참고 자료 링크는 제공된 근거에 없습니다.",
+        "문서 URL은 확인할 수 없습니다.",
+    )
+    with caplog.at_level(logging.INFO):
+        for footer in footers:
+            original = body + "\n\n" + footer
+            assert _answer_validation(
+                {"answer": original}, source_section=section, request_id=request_id,
+            ) == (body, None)
+            # Genuine lack of links is not rewritten.
+            assert _answer_validation({"answer": original}) == (original, None)
+            assert _answer_validation(
+                {"answer": footer}, source_section=section,
+            ) == (None, "MODEL_ANSWER_SOURCE_CONTRADICTION")
+            combined = _with_references(body, result)
+            assert combined is not None and combined.count("https://learn.microsoft.com/a") == 1
+            assert footer not in combined
+            assert footer not in caplog.text
+    assert caplog.text.count("source_absence_footer_removed") == len(footers)
+    assert str(request_id) in caplog.text
+
+
+def test_rel07c_footer_repair_persists_and_reuses_answer_without_retry(monkeypatch) -> None:
+    import asyncio
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.services.agent_run_answer_composer import AgentRunAnswerComposer
+    from app.services.agent_run_chat_result import AgentRunChatResultService
+    from app.services.conversation import ConversationService
+
+    url = "https://learn.microsoft.com/a"
+    # Synthetic evidence/body: REL-07C retained the reason, not model content.
+    result = replace(
+        _result(evidence={"content": "Run wsl --install.", "url": url}),
+        display_items=[], document_search=True,
+    )
+    monkeypatch.setattr(AgentRunChatResultService, "get_for_owner", AsyncMock(
+        return_value=result,
+    ))
+    profile = SimpleNamespace(
+        provider="OPENAI_COMPATIBLE", model="test", base_url="https://llm.test/v1",
+        credential_secret_id=None, request_timeout_ms=60_000,
+    )
+    monkeypatch.setattr(
+        "app.services.agent_run_answer_composer.LLMProfileRepository.get",
+        AsyncMock(return_value=profile),
+    )
+    request = SimpleNamespace(
+        agent_version_id=uuid.uuid4(), conversation_id=uuid.uuid4(),
+        raw_request_text="설치 방법과 참고 주소를 알려줘",
+    )
+    session = SimpleNamespace(
+        get=AsyncMock(side_effect=[request, SimpleNamespace(llm_profile_id=uuid.uuid4())]),
+        commit=AsyncMock(), execute=AsyncMock(),
+    )
+    body = "관리자 PowerShell에서 `wsl --install`을 실행합니다."
+    footer = "참고 문서 주소가 제공되지 않았습니다."
+    provider = SimpleNamespace(generate_json=AsyncMock(
+        return_value={"answer": body + "\n\n" + footer},
+    ))
+    append = AsyncMock()
+    monkeypatch.setattr(ConversationService, "append_message", append)
+    composer = AgentRunAnswerComposer(session=session, model_provider=provider)
+    cached = AsyncMock(return_value=None)
+    monkeypatch.setattr(composer, "_cached", cached)
+    owner = uuid.uuid4()
+    response = asyncio.run(composer.compose_for_owner(
+        agent_request_id=result.agent_request_id, requester_id=owner,
+    ))
+    assert response.generated and not response.from_cache and response.fallback_reason is None
+    assert response.answer_text.startswith(body + "\n\n")
+    assert response.answer_text.count(url) == 1 and footer not in response.answer_text
+    assert append.await_count == 1
+    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-05A"
+    assert append.call_args.kwargs["content_text"] == response.answer_text
+    cached.return_value = SimpleNamespace(content_text=response.answer_text)
+    replay = asyncio.run(composer.compose_for_owner(
+        agent_request_id=result.agent_request_id, requester_id=owner,
+    ))
+    assert replay.generated and replay.from_cache and replay.answer_text == response.answer_text
+    assert provider.generate_json.await_count == 1 and append.await_count == 1
+
+
+def test_source_absence_footer_ambiguous_or_embedded_claims_fail_closed() -> None:
+    section = _reference_section(_result(evidence={"url": "https://learn.microsoft.com/a"}))
+    body = "설치 안내입니다."
+    footer = "참고 문서 주소가 제공되지 않았습니다."
+    for answer in (
+        body + " " + footer,
+        body + "\n" + footer,
+        body + "\n\n" + footer + " 추가 설명입니다.",
+        footer + "\n\n" + body,
+        body + "\n\n" + footer + "\n\n참고 출처는 없습니다.",
+        body + "\n\n특정 버전의 " + footer,
+        body + "\n\n> " + footer,
+        body + "\n\n- " + footer,
+        body + '\n\n"' + footer + '"',
+        "참고 문서:\n\n" + footer,
+        "```\n" + body + "\n\n" + footer,
+        "`" + body + "\n\n" + footer,
+        body + "\n\n    " + footer,
+        body + "\n\n참고 문서 주소가 제공되지 않았습니다만 확인이 필요합니다.",
+    ):
+        assert _answer_validation(
+            {"answer": answer}, source_section=section,
+        ) == (None, "MODEL_ANSWER_SOURCE_CONTRADICTION"), answer
+
+
+def test_source_absence_footer_cannot_bypass_existing_answer_security() -> None:
+    section = _reference_section(_result(evidence={"url": "https://learn.microsoft.com/a"}))
+    footer = "\n\n참고 출처는 없습니다."
+    for body, reason in (
+        ("[REDACTED]", "MODEL_ANSWER_REDACTED"),
+        ("가" * 1_500, "MODEL_ANSWER_TOO_LONG"),
+        ("본문\u200b.", "MODEL_ANSWER_CONTROL_CHARACTER"),
+        ("https://invented.example/a", "MODEL_ANSWER_LINK_REJECTED"),
+        ("설치: `wsl --install -d Ubuntu`.", "MODEL_ANSWER_COMMAND_UNGROUNDED"),
+    ):
+        assert _answer_validation(
+            {"answer": body + footer}, source_section=section,
+            document_search=True, model_evidence={"content": "Run wsl --install."},
+        ) == (None, reason)
+    assert _answer_validation(
+        {"answer": "설치 안내입니다." + footer, "other": "private"},
+        source_section=section,
+    ) == (None, "MODEL_RESPONSE_SHAPE_INVALID")
+    body = "설치: `wsl --install`."
+    assert _answer_validation(
+        {"answer": body + footer}, source_section=section,
+        document_search=True, model_evidence={"content": "Run wsl --install."},
+    ) == (body, None)
+    # The earlier exact source-echo repair still uses the same server-only URL.
+    assert _answer_validation(
+        {"answer": body + footer + "\nhttps://learn.microsoft.com/a"},
+        source_section=section, document_search=True,
+        model_evidence={"content": "Run wsl --install."},
     ) == (body, None)
 
 
