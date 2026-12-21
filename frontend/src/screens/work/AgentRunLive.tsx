@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router';
 import { Bot, ChevronDown, ChevronUp, Loader2, RefreshCw, Send } from 'lucide-react';
+import { AgentAnswer } from './AgentAnswer';
 import Button from '../../components/ui/Button';
 import StatusBadge from '../../components/ui/StatusBadge';
 import { InlineAlert } from '../../components/ui/EmptyState';
@@ -133,6 +134,7 @@ interface ChatMessage {
   id: string;
   role: ChatRole;
   text: string;
+  generated?: boolean;
 }
 
 const TERMINAL_EXECUTION = new Set([
@@ -361,12 +363,12 @@ export default function AgentRunLive() {
     }
   }, []);
 
-  const pushMessage = useCallback((role: ChatRole, text: string) => {
+  const pushMessage = useCallback((role: ChatRole, text: string, generated = false) => {
     const trimmed = text.trim();
     if (!trimmed) return;
     // A final answer ends progress reporting for the current request.
     if (role === 'system' && chatResultAnnouncedFor.current) return;
-    const message: ChatMessage = { id: nextMessageId(), role, text: trimmed };
+    const message: ChatMessage = { id: nextMessageId(), role, text: trimmed, generated };
     setMessages((prev) => {
       if (role !== 'system') {
         return [...prev, message];
@@ -485,7 +487,7 @@ export default function AgentRunLive() {
             chatResultAnnouncedFor.current = '';
             return;
           }
-          pushMessage('assistant', composed.answer_text);
+          pushMessage('assistant', composed.answer_text, composed.generated);
         } catch (composeErr: unknown) {
           if (isAbortError(composeErr) || signal?.aborted) {
             chatResultAnnouncedFor.current = '';
@@ -1125,7 +1127,9 @@ export default function AgentRunLive() {
                   : 'text-xs text-slate-500 px-1'
             }
           >
-            {message.text}
+            {message.role === 'assistant' && message.generated
+              ? <AgentAnswer text={message.text} />
+              : message.text}
           </div>
         ))}
 

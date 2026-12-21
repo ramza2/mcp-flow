@@ -628,7 +628,7 @@ def test_rel04c_document_answer_persists_without_model_links(monkeypatch, caplog
     assert provider.generate_json.await_count == 1
     assert append.await_count == 1
     assert append.call_args.kwargs["content_text"] == response.answer_text
-    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-06A"
+    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-07A"
     model_payload = json.loads(provider.generate_json.call_args.kwargs["messages"][1]["content"])
     assert url not in json.dumps(model_payload)
     assert "source_echo_removed" in caplog.text
@@ -811,7 +811,7 @@ def test_rel07c_footer_repair_persists_and_reuses_answer_without_retry(monkeypat
     assert response.answer_text.startswith(body + "\n\n")
     assert response.answer_text.count(url) == 1 and footer not in response.answer_text
     assert append.await_count == 1
-    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-06A"
+    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-07A"
     assert append.call_args.kwargs["content_text"] == response.answer_text
     cached.return_value = SimpleNamespace(content_text=response.answer_text)
     replay = asyncio.run(composer.compose_for_owner(
@@ -1098,3 +1098,56 @@ def test_document_excerpt_prefers_unseen_secondary_option_and_skips_unfit_core()
     assert "`client --fetch A`" in excerpt
     assert "`client --fetch --remote`" in excerpt and "`client --verify`" in excerpt
     assert "client --inspect" not in excerpt
+
+
+def test_rank_before_limit_and_share_safe_reference_set() -> None:
+    from dataclasses import replace
+
+    rows = [
+        {"title": "Atlas charts", "url": "https://docs.example.org/linux/chart"},
+        {"title": "Atlas FAQ"},
+        {"title": "Atlas logs", "url": "https://docs.example.org/linux/logs"},
+        {"title": "Atlas plugins", "url": "https://docs.example.org/linux/plugins"},
+        {"title": "Install Atlas", "url": "https://docs.example.org/linux/install"},
+        {"title": "Atlas setup", "url": "https://docs.example.org/linux/setup"},
+        {"title": "Atlas setup", "url": "https://docs.example.org/linux/setup"},
+        {"title": "Atlas install", "url": "https://docs.example.org/linux/setup?key=secret"},
+    ]
+    question = "Linux Atlas 설치 방법"
+    result = replace(_result(evidence={"results": rows}), document_search=True)
+    messages = _build_messages(question=question, result=result)
+    assert "https://" not in messages[1]["content"]
+    assert json.loads(messages[1]["content"])["server_reference_count"] == 2
+    section = _reference_section(result, question=question)
+    assert section.splitlines()[1:] == [
+        "- Install Atlas", "  https://docs.example.org/linux/install",
+        "- Atlas setup", "  https://docs.example.org/linux/setup",
+    ]
+    assert _with_references("설치 절차", result, question=question) == "설치 절차\n\n" + section
+    assert _fallback_text(replace(result, display_items=[]), question=question).endswith(section)
+    ordinary = replace(result, document_search=False)
+    assert _reference_section(ordinary, question=question) == _reference_section(result)
+    assert _reference_section(result, question="없는검색어") == _reference_section(result)
+
+
+def test_document_reference_notice_removed_only_after_validation() -> None:
+    section = _reference_section(_result(evidence={"url": "https://docs.example.org/linux/a"}))
+    body = "1. `atlas init` 실행. 2. 설정을 확인합니다."
+    note = "정확한 URL은 서버에서 추가로 제공됩니다."
+    footer = "참고 문서는 'Atlas setup', 'Atlas FAQ' 등이며, " + note
+
+    def validate(text, sources=section):
+        return _answer_validation(
+            {"answer": text}, document_search=True, source_section=sources,
+            model_evidence={"content": "atlas init"},
+        )
+
+    for suffix in (note, footer):
+        assert validate(body + " " + suffix) == (body, None)
+        assert validate(body + " " + suffix, "") == (body + " " + suffix, None)
+    assert validate(note)[0] is None
+    assert validate(body + " https://bad.example/ " + note)[0] is None
+    assert validate(body + " [REDACTED] " + note)[0] is None
+    assert validate("실행: `wsl --unknown`. " + note)[1] == "MODEL_ANSWER_COMMAND_UNGROUNDED"
+    for text in ("인증 서버에서 토큰을 제공합니다.", note + " 다음 단계를 확인하세요."):
+        assert validate(text) == (text, None)

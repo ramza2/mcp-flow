@@ -14,6 +14,7 @@ import unicodedata
 import uuid
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,6 +28,7 @@ from app.services.agent_run_chat_result import (
     CHAT_EVIDENCE_MAX_BYTES,
     AgentRunChatResult,
     AgentRunChatResultService,
+    _document_query_terms,
     _is_url_field,
     _utf8_json_size,
     _whole_url,
@@ -41,7 +43,7 @@ _MAX_GENERATION_TOKENS = 1_024
 _MAX_EVIDENCE_BYTES = CHAT_EVIDENCE_MAX_BYTES
 # Do not reuse historical answers produced before source validation.
 _ANSWER_KIND = "AGENT_RUN_GROUNDED_ANSWER_V2"
-_ANSWER_POLICY = "MCP-ANS-06A"
+_ANSWER_POLICY = "MCP-ANS-07A"
 _MAX_SOURCES = 3
 _MAX_SOURCE_SECTION_CHARS = 850
 _MAX_SOURCE_URL_CHARS = 400
@@ -140,11 +142,11 @@ class ComposedAgentAnswer:
     fallback_reason: str | None
 
 
-def _fallback_text(result: AgentRunChatResult) -> str:
+def _fallback_text(result: AgentRunChatResult, *, question: str = "") -> str:
     if result.available and not result.display_items:
         return _with_references(
             "자연어 답변을 생성하지 못했습니다. 검증된 구조화 조회 결과를 받았습니다.",
-            result,
+            result, question=question,
         ) or "자연어 답변을 생성하지 못했습니다."
     return _fallback_display_text(result)
 
@@ -246,20 +248,17 @@ def _source_title(value: Any) -> str | None:
     return value.strip()
 
 
-def _source_rows(evidence: Any) -> list[tuple[str | None, str]]:
-    """Extract only complete URL fields from the bounded projection, in order."""
+def _source_rows(evidence: Any, *, question: str = "") -> list[tuple[str | None, str]]:
+    """Rank only existing safe document URLs. Keep retrieval order for ties."""
     rows: list[tuple[str | None, str]] = []
     seen: set[str] = set()
 
     def visit(node: Any) -> None:
-        if len(rows) >= _MAX_SOURCES:
-            return
         if isinstance(node, dict):
             title = _source_title(node.get("title"))
             for key, value in node.items():
                 if (
-                    len(rows) < _MAX_SOURCES
-                    and _is_url_field(key)
+                    _is_url_field(key)
                     and isinstance(value, str)
                     and len(value) <= _MAX_SOURCE_URL_CHARS
                     and _SOURCE_URL.fullmatch(value)
@@ -275,14 +274,33 @@ def _source_rows(evidence: Any) -> list[tuple[str | None, str]]:
                 visit(item)
 
     visit(evidence)
-    return rows
+    terms = set(_document_query_terms(question))
+    if terms and len(rows) > 1:
+        def matches(text: str) -> set[str]:
+            return terms.intersection(re.findall(r"[^\W_]+", text.casefold()))
+
+        # Shared directories can cover unrelated subtopics. Count a common
+        # path term only if the document's title also explicitly uses it.
+        paths = [matches(urlsplit(url).path) for _, url in rows]
+        shared = set.intersection(*paths)
+        ranked = [
+            (len(matches(row[0] or "") | (path - shared)), row)
+            for row, path in zip(rows, paths, strict=True)
+        ]
+        ranked.sort(key=lambda pair: pair[0], reverse=True)
+        if ranked and ranked[0][0]:
+            # When a multi-term match exists, reject product-only matches.
+            minimum = min(2, ranked[0][0])
+            rows = [row for hits, row in ranked if hits >= minimum]
+    return rows[:_MAX_SOURCES]
 
 
-def _reference_section(result: AgentRunChatResult) -> str:
+def _reference_section(result: AgentRunChatResult, *, question: str = "") -> str:
     if not result.available:
         return ""
     lines = ["조회 결과의 참고 출처 (문장별 인용 아님):"]
-    for title, url in _source_rows(_prompt_evidence(result)):
+    query = question if result.document_search else ""
+    for title, url in _source_rows(_prompt_evidence(result), question=query):
         row = f"- {title}\n  {url}" if title else f"- {url}"
         if len("\n".join([*lines, row])) > _MAX_SOURCE_SECTION_CHARS:
             break
@@ -293,10 +311,12 @@ def _reference_section(result: AgentRunChatResult) -> str:
     return "\n\n".join(sections)
 
 
-def _with_references(answer: str, result: AgentRunChatResult) -> str | None:
+def _with_references(
+    answer: str, result: AgentRunChatResult, *, question: str = "",
+) -> str | None:
     if len(answer) > _MAX_BODY_CHARS:
         return None
-    section = _reference_section(result)
+    section = _reference_section(result, question=question)
     combined = f"{answer}\n\n{section}" if section else answer
     return combined if len(combined) <= _MAX_ANSWER_CHARS else None
 
@@ -310,6 +330,9 @@ def _rendered_reference_urls(section: str) -> set[str]:
 
 
 _DOCUMENT_COMMAND_GUIDANCE = """
+Answer the task directly. Do not list reference titles, describe the server,
+or promise that links will be supplied. For procedures, put each step on a
+new numbered line. Use single backticks for complete literal commands.
 For documentation search, before including any command, check its full literal
 against a single contiguous evidence fragment; an omission marker separates
 fragments. Do not combine fragments or complete a partial command. Preserve
@@ -323,11 +346,12 @@ guess a command from the question, or report missing reference addresses.
 
 def _build_messages(*, question: str, result: AgentRunChatResult) -> list[dict[str, str]]:
     """Use only the validated, bounded projection. No raw Tool or binding data."""
+    section = _reference_section(result, question=question)
     user_payload = {
         "question": question[:4_000],
         "evidence": _answer_prompt_evidence(_prompt_evidence(result)),
         "evidence_truncated": result.truncated,
-        "server_reference_count": len(_rendered_reference_urls(_reference_section(result))),
+        "server_reference_count": len(_rendered_reference_urls(section)),
     }
     return [
         {
@@ -437,6 +461,15 @@ def _grounded_wsl_options(answer: str, model_evidence: Any) -> bool:
     )
 
 
+# Only remove a final presentation note, never a sentence about the user's server.
+_REFERENCE_NOTICE = re.compile(
+    r"(?:^|(?<=[.!?])\s+|\n+)"
+    r"(?:(?:참고 문서|참고 자료)(?:는|은) "
+    r"(?:'[^'\n]{1,120}'(?:, )?){1,6} 등이며, )?"
+    r"(?:정확한 )?(?:URL|참고 문서 주소|링크)(?:은|는) 서버에서 (?:추가로 )?제공됩니다[.]?\Z"
+)
+
+
 def _answer_validation(
     payload: Any, *, allow_wsl_exe: bool = False,
     model_evidence: Any = None,
@@ -493,6 +526,12 @@ def _answer_validation(
             return None, "MODEL_ANSWER_SOURCE_CONTRADICTION"
     if document_search and not _grounded_wsl_options(answer, model_evidence):
         return None, "MODEL_ANSWER_COMMAND_UNGROUNDED"
+    if document_search and _rendered_reference_urls(source_section):
+        notice = _REFERENCE_NOTICE.search(answer)
+        if notice and answer[:notice.start()].count("`") % 2 == 0:
+            answer = answer[:notice.start()].rstrip()
+            if not answer:
+                return None, "MODEL_ANSWER_EMPTY"
     if removed and request_id is not None:
         logger.info(
             "agent_answer source_echo_removed agent_request_id=%s count=%s",
@@ -573,7 +612,7 @@ class AgentRunAnswerComposer:
             return ComposedAgentAnswer(
                 agent_request_id=agent_request_id,
                 execution_id=result.execution_id,
-                answer_text=_fallback_text(result),
+                answer_text=_fallback_text(result, question=request.raw_request_text),
                 generated=False,
                 from_cache=False,
                 fallback_reason="NO_LLM_PROFILE",
@@ -602,11 +641,13 @@ class AgentRunAnswerComposer:
                 payload,
                 allow_wsl_exe=_evidence_contains_wsl_exe(model_evidence),
                 model_evidence=model_evidence,
-                source_section=_reference_section(result),
+                source_section=_reference_section(result, question=request.raw_request_text),
                 request_id=agent_request_id,
                 document_search=result.document_search,
             )
-            answer = _with_references(text, result) if text is not None else None
+            answer = _with_references(
+                text, result, question=request.raw_request_text,
+            ) if text is not None else None
             if text is not None and answer is None:
                 failure_reason = "MODEL_ANSWER_COMBINED_TOO_LONG"
         except ModelProviderError as exc:
@@ -633,7 +674,7 @@ class AgentRunAnswerComposer:
             return ComposedAgentAnswer(
                 agent_request_id=agent_request_id,
                 execution_id=result.execution_id,
-                answer_text=_fallback_text(result),
+                answer_text=_fallback_text(result, question=request.raw_request_text),
                 generated=False,
                 from_cache=False,
                 fallback_reason=failure_reason,
