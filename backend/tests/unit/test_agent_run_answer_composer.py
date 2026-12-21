@@ -628,7 +628,7 @@ def test_rel04c_document_answer_persists_without_model_links(monkeypatch, caplog
     assert provider.generate_json.await_count == 1
     assert append.await_count == 1
     assert append.call_args.kwargs["content_text"] == response.answer_text
-    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-07A"
+    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-08A"
     model_payload = json.loads(provider.generate_json.call_args.kwargs["messages"][1]["content"])
     assert url not in json.dumps(model_payload)
     assert "source_echo_removed" in caplog.text
@@ -811,7 +811,7 @@ def test_rel07c_footer_repair_persists_and_reuses_answer_without_retry(monkeypat
     assert response.answer_text.startswith(body + "\n\n")
     assert response.answer_text.count(url) == 1 and footer not in response.answer_text
     assert append.await_count == 1
-    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-07A"
+    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-08A"
     assert append.call_args.kwargs["content_text"] == response.answer_text
     cached.return_value = SimpleNamespace(content_text=response.answer_text)
     replay = asyncio.run(composer.compose_for_owner(
@@ -1151,3 +1151,313 @@ def test_document_reference_notice_removed_only_after_validation() -> None:
     assert validate("실행: `wsl --unknown`. " + note)[1] == "MODEL_ANSWER_COMMAND_UNGROUNDED"
     for text in ("인증 서버에서 토큰을 제공합니다.", note + " 다음 단계를 확인하세요."):
         assert validate(text) == (text, None)
+
+# MCP-ANS-08A: REL-10D-R1 established that the three known literals were
+# present, not which model output failed. These are synthetic regressions.
+
+
+def test_document_command_examples_are_literal_generic_and_deduplicated() -> None:
+    from dataclasses import replace
+
+    content = (
+        "Run client --inspect. Use `client --fetch Alpha`. "
+        "Run `client --fetch Alpha`. Use `client --fetch Beta`. "
+        "Use `tool --check --verbose`. No guesses."
+    )
+    result = replace(_result(evidence={"results": [
+        {"content": content, "url": "https://docs.example.org/install"},
+        {"content": content, "url": "https://docs.example.org/install"},
+    ]}), document_search=True)
+    payload = json.loads(_build_messages(question="client setup", result=result)[1]["content"])
+    assert set(payload["command_examples"]) == {
+        "client --inspect", "client --fetch Alpha", "client --fetch Beta", "tool --check --verbose",
+    }
+    assert len(payload["command_examples"]) == 4
+    assert all(literal in content for literal in payload["command_examples"])
+    assert "https://" not in json.dumps(payload)
+    assert "command_examples" not in json.loads(
+        _build_messages(question="client setup", result=replace(
+            result, document_search=False,
+        ))[1]["content"],
+    )
+
+
+def test_document_command_examples_preserve_three_known_literals() -> None:
+    from dataclasses import replace
+
+    content = (
+        "Run wsl --install. Verify wsl.exe --list --verbose.\n…\n"
+        "Use `wsl --list --online`."
+    )
+    result = replace(_result(evidence={"results": [{
+        "title": "Install WSL", "content": content, "url": "https://docs.example.org/wsl/install",
+    }]}), document_search=True)
+    payload = json.loads(_build_messages(question="WSL 설치", result=result)[1]["content"])
+    assert set(payload["command_examples"]) == {
+        "wsl --install", "wsl.exe --list --verbose", "wsl --list --online",
+    }
+    answer = "\n".join(f"{i}. `{cmd}` 실행." for i, cmd in enumerate(
+        payload["command_examples"], 1,
+    ))
+    assert _answer_validation(
+        {"answer": answer}, model_evidence=payload["evidence"],
+        document_search=True, allow_wsl_exe=True,
+    ) == (answer, None)
+
+
+def test_document_command_examples_do_not_synthesize_partial_or_link_literals() -> None:
+    from dataclasses import replace
+
+    rows = [
+        {"content": "Run `client --fetch https://example.org/private`."},
+        {"content": "Run `client --fetch … --remote`."},
+        {"content": "client --fetch\n…\n--remote"},
+        {"content": "Use ``client --wrong``."},
+        {"content": "Run `client --too-long " + "A" * 180 + "`."},
+        {"content": "Run `unknown.exe --flag`."},
+        {"content": "Run `client --fetch A; other`."},
+        {"content": "Run `client --fetch` [REDACTED]."},
+        {"content": "Run client --fetch a possible value."},
+        {"content": "Run `client --verify`."},
+    ]
+    result = replace(_result(evidence={"results": rows}), document_search=True)
+    payload = json.loads(_build_messages(question="client", result=result)[1]["content"])
+    assert payload["command_examples"] == ["client --verify"]
+    assert "https://" not in json.dumps(payload)
+
+
+def test_document_command_examples_respect_combined_budget_without_evidence_eviction() -> None:
+    from dataclasses import replace
+
+    from app.services.agent_run_chat_result import _utf8_json_size
+
+    content = " ".join(f"`client --verify{i}`." for i in range(16))
+    max_padding = CHAT_EVIDENCE_MAX_BYTES - _utf8_json_size({
+        "content": content, "description": "",
+    })
+    for padding in (0, max_padding - 100, max_padding):
+        evidence = {"content": content, "description": "x" * padding}
+        result = replace(_result(evidence=evidence), document_search=True)
+        payload = json.loads(_build_messages(question="client", result=result)[1]["content"])
+        assert payload["evidence"] == evidence
+        examples = payload.get("command_examples", [])
+        assert len(examples) <= 12
+        if examples:
+            assert _utf8_json_size({
+                "evidence": payload["evidence"], "command_examples": examples,
+            }) <= CHAT_EVIDENCE_MAX_BYTES
+        if padding == 0:
+            assert len(examples) == 12
+        if padding == max_padding:
+            assert not examples
+
+
+def test_document_prompt_and_reference_selection_share_ranked_rows() -> None:
+    from dataclasses import replace
+
+    rows = [
+        {"title": "Atlas charts", "url": "https://docs.example.org/atlas/charts",
+         "content": "`client --chart`."},
+        {"title": "Install Atlas", "url": "https://docs.example.org/atlas/install",
+         "content": "`client --install`."},
+        {"title": "Atlas setup", "url": "https://docs.example.org/atlas/setup",
+         "content": "`client --setup`."},
+        {"title": "Atlas setup", "url": "https://docs.example.org/atlas/setup",
+         "content": "`client --verify`."},
+        {"title": "Unlinked", "content": "`client --guess`."},
+    ]
+    original = {"results": rows, "content": "`client --unrelated`."}
+    result = replace(_result(evidence=original), document_search=True,
+                     result_details=[{"title": row["title"]} for row in rows])
+    question = "Atlas 설치"
+    payload = json.loads(_build_messages(question=question, result=result)[1]["content"])
+    assert payload["server_reference_count"] == 2
+    assert payload["evidence_truncated"] is True
+    assert [row["title"] for row in payload["evidence"]["results"]] == [
+        "Install Atlas", "Atlas setup", "Atlas setup",
+    ]
+    assert payload["command_examples"] == [
+        "client --install", "client --setup", "client --verify",
+    ]
+    section = _reference_section(result, question=question)
+    assert "charts" not in section
+    assert "https://docs.example.org/atlas/install" in section
+    assert "https://docs.example.org/atlas/setup" in section
+    assert result.safe_evidence is original and len(original["results"]) == 5
+    assert len(result.result_details) == 5
+
+
+def test_document_prompt_excludes_sources_beyond_actual_render_budget() -> None:
+    from dataclasses import replace
+
+    rows = [
+        {"url": "https://docs.example.org/" + ch * 370, "content": f"`client --{ch}`."}
+        for ch in "abcd"
+    ]
+    result = replace(_result(evidence={"results": rows}), document_search=True)
+    payload = json.loads(_build_messages(question="client", result=result)[1]["content"])
+    assert payload["server_reference_count"] == 2
+    assert payload["command_examples"] == ["client --a", "client --b"]
+    assert len(payload["evidence"]["results"]) == 2
+
+
+def test_no_renderable_reference_retains_source_less_evidence() -> None:
+    from dataclasses import replace
+
+    evidence = {"results": [
+        {"title": "manual", "content": "`client --verify`."},
+    ]}
+    result = replace(_result(evidence=evidence), document_search=True)
+    payload = json.loads(_build_messages(question="client", result=result)[1]["content"])
+    assert payload["evidence"] == evidence
+    assert payload["server_reference_count"] == 0
+    assert payload["command_examples"] == ["client --verify"]
+
+
+def test_command_gate_diagnostics_distinguish_format_literal_and_boundary(caplog) -> None:
+    import logging
+
+    evidence = {"content": "wsl --install. wsl --list --online. "}
+    body = (
+        "`wsl --install`. wsl --install. `wsl --PRIVATE_MODEL_VALUE`. `wsl --list`."
+    )
+    with caplog.at_level(logging.INFO):
+        assert _answer_validation(
+            {"answer": body}, model_evidence=evidence, document_search=True,
+            request_id=uuid.uuid4(),
+        ) == (None, "MODEL_ANSWER_COMMAND_UNGROUNDED")
+    assert "code_format_or_boundary=1" in caplog.text
+    assert "literal_not_in_evidence=1" in caplog.text
+    assert "option_sequence_boundary=1" in caplog.text
+    assert "PRIVATE_MODEL_VALUE" not in caplog.text
+    assert "wsl --" not in caplog.text
+
+
+def test_document_composer_rejects_command_from_unselected_row_without_retry(
+    monkeypatch, caplog,
+) -> None:
+    import asyncio
+    import logging
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.services.agent_run_answer_composer import AgentRunAnswerComposer
+    from app.services.agent_run_chat_result import AgentRunChatResultService
+
+    url = "https://docs.example.org/wsl/install"
+    result = replace(_result(evidence={"results": [
+        {"title": "Install WSL", "url": url, "content": "Run wsl --install."},
+        {"title": "WSL charts", "url": "https://docs.example.org/wsl/charts",
+         "content": "Run wsl --PRIVATE_MODEL_VALUE."},
+    ]}), document_search=True, display_items=[])
+    monkeypatch.setattr(
+        AgentRunChatResultService, "get_for_owner", AsyncMock(return_value=result),
+    )
+    profile = SimpleNamespace(
+        provider="OPENAI_COMPATIBLE", model="test", base_url="https://llm.test/v1",
+        credential_secret_id=None, request_timeout_ms=60_000,
+    )
+    monkeypatch.setattr(
+        "app.services.agent_run_answer_composer.LLMProfileRepository.get",
+        AsyncMock(return_value=profile),
+    )
+    request = SimpleNamespace(agent_version_id=uuid.uuid4(), raw_request_text="WSL 설치")
+    session = SimpleNamespace(
+        get=AsyncMock(side_effect=[request, SimpleNamespace(llm_profile_id=uuid.uuid4())]),
+        commit=AsyncMock(),
+    )
+    provider = SimpleNamespace(generate_json=AsyncMock(
+        return_value={"answer": "실행: `wsl --PRIVATE_MODEL_VALUE`."},
+    ))
+    composer = AgentRunAnswerComposer(session=session, model_provider=provider)
+    monkeypatch.setattr(composer, "_cached", AsyncMock(return_value=None))
+    with caplog.at_level(logging.INFO):
+        response = asyncio.run(composer.compose_for_owner(
+            agent_request_id=result.agent_request_id, requester_id=uuid.uuid4(),
+        ))
+    assert not response.generated and not response.from_cache
+    assert response.fallback_reason == "MODEL_ANSWER_COMMAND_UNGROUNDED"
+    assert url in response.answer_text and "charts" not in response.answer_text
+    assert provider.generate_json.await_count == 1
+    payload = json.loads(provider.generate_json.call_args.kwargs["messages"][1]["content"])
+    assert payload["command_examples"] == ["wsl --install"]
+    assert "PRIVATE_MODEL_VALUE" not in str(payload)
+    assert "literal_not_in_evidence=1" in caplog.text
+    assert "PRIVATE_MODEL_VALUE" not in caplog.text + response.answer_text
+
+
+def test_command_gate_reports_oversized_literal_without_raw_text(caplog) -> None:
+    import logging
+
+    literal = "wsl --" + "x" * 160
+    with caplog.at_level(logging.INFO):
+        assert _answer_validation(
+            {"answer": f"`{literal}`."}, model_evidence={"content": literal},
+            document_search=True, request_id=uuid.uuid4(),
+        ) == (None, "MODEL_ANSWER_COMMAND_UNGROUNDED")
+    assert "literal_shape_or_size=1" in caplog.text
+    assert literal not in caplog.text
+
+
+def test_document_composer_uses_same_selected_evidence_on_success_and_cache(
+    monkeypatch,
+) -> None:
+    import asyncio
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.services.agent_run_answer_composer import AgentRunAnswerComposer
+    from app.services.agent_run_chat_result import AgentRunChatResultService
+    from app.services.conversation import ConversationService
+
+    url = "https://docs.example.org/wsl/install"
+    result = replace(_result(evidence={"results": [
+        {"title": "Install WSL", "url": url, "content": "Run wsl --install."},
+        {"title": "WSL charts", "url": "https://docs.example.org/wsl/charts",
+         "content": "Run wsl --chart."},
+    ]}), document_search=True, display_items=[])
+    monkeypatch.setattr(
+        AgentRunChatResultService, "get_for_owner", AsyncMock(return_value=result),
+    )
+    profile = SimpleNamespace(
+        provider="OPENAI_COMPATIBLE", model="test", base_url="https://llm.test/v1",
+        credential_secret_id=None, request_timeout_ms=60_000,
+    )
+    monkeypatch.setattr(
+        "app.services.agent_run_answer_composer.LLMProfileRepository.get",
+        AsyncMock(return_value=profile),
+    )
+    request = SimpleNamespace(
+        agent_version_id=uuid.uuid4(), raw_request_text="WSL 설치",
+        conversation_id=uuid.uuid4(),
+    )
+    session = SimpleNamespace(
+        get=AsyncMock(side_effect=[request, SimpleNamespace(llm_profile_id=uuid.uuid4())]),
+        commit=AsyncMock(), execute=AsyncMock(),
+    )
+    body = "1. `wsl --install` 실행."
+    provider = SimpleNamespace(generate_json=AsyncMock(return_value={"answer": body}))
+    composer = AgentRunAnswerComposer(session=session, model_provider=provider)
+    cached = AsyncMock(return_value=None)
+    monkeypatch.setattr(composer, "_cached", cached)
+    append = AsyncMock()
+    monkeypatch.setattr(ConversationService, "append_message", append)
+    owner = uuid.uuid4()
+    response = asyncio.run(composer.compose_for_owner(
+        agent_request_id=result.agent_request_id, requester_id=owner,
+    ))
+    assert response.generated and not response.from_cache
+    assert body in response.answer_text and url in response.answer_text
+    assert "charts" not in response.answer_text
+    payload = json.loads(provider.generate_json.call_args.kwargs["messages"][1]["content"])
+    assert payload["command_examples"] == ["wsl --install"]
+    assert "charts" not in str(payload)
+    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-08A"
+    cached.return_value = SimpleNamespace(content_text=response.answer_text)
+    replay = asyncio.run(composer.compose_for_owner(
+        agent_request_id=result.agent_request_id, requester_id=owner,
+    ))
+    assert replay.generated and replay.from_cache and replay.answer_text == response.answer_text
+    assert provider.generate_json.await_count == 1 and append.await_count == 1
