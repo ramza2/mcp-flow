@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -52,12 +54,30 @@ from app.schemas.execution_plan import (
     default_plan_limits,
 )
 from app.services.policy_snapshot import build_safe_tool_policy_snapshot
-from sqlalchemy import update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy import URL, update
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 
 from tests.unit.test_execution_creation import _install_no_side_effects, _seed_ready
 
 _AV = uuid.uuid4()
+
+
+@pytest.fixture
+async def db_engine(tmp_path: Path) -> AsyncIterator[AsyncEngine]:
+    # Siblings settle in separate sessions after concurrent tool calls. An
+    # in-memory StaticPool would let both commit on the same SQLite connection.
+    engine = create_async_engine(
+        URL.create("sqlite+aiosqlite", database=str(tmp_path / "dag.sqlite3"))
+    )
+    try:
+        yield engine
+    finally:
+        await engine.dispose()
 
 
 class _OkClient:
