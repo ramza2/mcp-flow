@@ -793,7 +793,10 @@ async def test_chat_result_composes_generic_schema_declared_tool(
             if case == "docs_source_absence_footer":
                 blocks.append({"type": "text", "text": "\n참고 문서 주소가 제공되지 않았습니다."})
             if case == "docs_source_contradiction":
-                blocks.append({"type": "text", "text": "추가로 참고 문서 주소가 제공되지 않았습니다."})
+                blocks.append({
+                    "type": "text",
+                    "text": "추가로 참고 문서 주소가 제공되지 않았습니다.",
+                })
             return {"blocks": blocks}
         if case == "large_docs_model_error":
             from app.model_provider.errors import ModelProviderError
