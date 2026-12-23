@@ -12,6 +12,7 @@ import httpx
 from app.core.secrets import ResolvedSecret, SecretResolver, UnimplementedSecretResolver
 from app.model_provider.errors import (
     CREDENTIAL_UNAVAILABLE,
+    PROTOCOL,
     UNSUPPORTED_PROVIDER,
     ModelProviderError,
 )
@@ -21,6 +22,7 @@ from app.model_provider.openai_compatible import (
     ConnectionProbeResult,
     OpenAICompatibleAdapter,
 )
+from app.model_provider.structured_output import DocumentAnswerSchema
 from app.schemas.model_profile import ModelProfileConnectionTestResponse
 
 
@@ -72,8 +74,13 @@ class ModelProviderClient:
         *,
         http: httpx.AsyncClient | None = None,
         secret_resolver: SecretResolver | None = None,
+        enable_document_schema: bool = False,
     ) -> None:
-        self._adapter = OpenAICompatibleAdapter(http=http)
+        self._enable_document_schema = enable_document_schema
+        self._adapter = (
+            OpenAICompatibleAdapter(http=http, enable_document_schema=True)
+            if enable_document_schema else OpenAICompatibleAdapter(http=http)
+        )
         self._secrets: SecretResolver = secret_resolver or UnimplementedSecretResolver()
 
     async def aclose(self) -> None:
@@ -228,6 +235,7 @@ class ModelProviderClient:
         *,
         messages: list[dict[str, Any]],
         parameters: dict[str, Any] | None = None,
+        document_schema: DocumentAnswerSchema | None = None,
     ) -> dict[str, Any]:
         """Production OpenAI-compatible chat completion → JSON object."""
 
@@ -239,7 +247,20 @@ class ModelProviderClient:
                 ),
                 retryable=False,
             )
+        if document_schema is not None and (
+            not self._enable_document_schema
+            or type(document_schema) is not DocumentAnswerSchema
+            or parameters is not None
+        ):
+            raise ModelProviderError(
+                error_code=PROTOCOL,
+                message="Document Schema interface is unavailable or invalid.",
+                retryable=False,
+            )
         bearer = await self._resolve_bearer_or_raise(target.credential_secret_id)
+        schema_kwargs = (
+            {"document_schema": document_schema} if document_schema is not None else {}
+        )
         return await self._adapter.generate_json(
             base_url=target.base_url,
             model=target.model,
@@ -247,4 +268,5 @@ class ModelProviderClient:
             parameters=parameters,
             bearer_token=bearer,
             timeout_ms=effective_request_timeout_ms(target.request_timeout_ms),
+            **schema_kwargs,
         )

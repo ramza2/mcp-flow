@@ -25,6 +25,10 @@ from app.model_provider.errors import (
     TLS,
     ModelProviderError,
 )
+from app.model_provider.structured_output import (
+    DOCUMENT_GENERATION_TOKENS,
+    DocumentAnswerSchema,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -77,14 +81,41 @@ _RESERVED_CHAT_PARAMETER_KEYS = frozenset(
         "tool_choice",
         "functions",
         "function_call",
+        # Never permit alternative structured-generation bypasses via profile
+        # parameters; STRUCT-01 reserves these independently at the Gateway.
+        "guided_json",
+        "guided_regex",
+        "guided_choice",
+        "guided_grammar",
+        "structured_outputs",
+        "json_schema",
     }
 )
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON object key.")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(_value: str) -> None:
+    raise ValueError("Non-JSON constant.")
 
 
 class OpenAICompatibleAdapter:
     """OpenAI-compatible HTTP adapter for probes, embeddings, and JSON chat."""
 
-    def __init__(self, http: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self, http: httpx.AsyncClient | None = None, *, enable_document_schema: bool = False,
+    ) -> None:
+        if enable_document_schema and http is None:
+            raise ValueError("Document Schema requires explicit transport injection.")
+        # No operational configuration or production call site enables this.
+        self._enable_document_schema = enable_document_schema
         self._http = http
         self._owns_http = http is None
 
@@ -541,7 +572,9 @@ class OpenAICompatibleAdapter:
         body["response_format"] = {"type": "json_object"}
         return body
 
-    def _parse_chat_json_content(self, payload: Any) -> dict[str, Any]:
+    def _parse_chat_json_content(
+        self, payload: Any, *, document_schema: DocumentAnswerSchema | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise ModelProviderError(
                 error_code=PROTOCOL,
@@ -555,6 +588,12 @@ class OpenAICompatibleAdapter:
                 message="Chat completion response missing choices.",
                 retryable=False,
             )
+        if document_schema is not None and len(choices) != 1:
+            raise ModelProviderError(
+                error_code=PROTOCOL,
+                message="Structured chat completion must contain exactly one choice.",
+                retryable=False,
+            )
         first = choices[0]
         if not isinstance(first, dict):
             raise ModelProviderError(
@@ -562,11 +601,26 @@ class OpenAICompatibleAdapter:
                 message="Chat completion choice must be an object.",
                 retryable=False,
             )
+        if document_schema is not None and first.get("finish_reason") != "stop":
+            # A parseable prefix is not proof of a complete constrained answer.
+            raise ModelProviderError(
+                error_code=PROTOCOL,
+                message="Structured chat completion did not finish normally.",
+                retryable=False,
+            )
         message = first.get("message")
         if not isinstance(message, dict):
             raise ModelProviderError(
                 error_code=PROTOCOL,
                 message="Chat completion message must be an object.",
+                retryable=False,
+            )
+        if document_schema is not None and (
+            message.get("tool_calls") or message.get("function_call")
+        ):
+            raise ModelProviderError(
+                error_code=PROTOCOL,
+                message="Structured chat completion contains unexpected tool calls.",
                 retryable=False,
             )
         content = message.get("content")
@@ -580,7 +634,7 @@ class OpenAICompatibleAdapter:
         # <think>...</think>. Drop only leading think blocks; keep the existing
         # strict JSON contract for the actual assistant payload.
         json_content = content.lstrip()
-        while json_content.startswith("<think>"):
+        while document_schema is None and json_content.startswith("<think>"):
             closing = json_content.find("</think>")
             if closing < 0:
                 raise ModelProviderError(
@@ -590,8 +644,19 @@ class OpenAICompatibleAdapter:
                 )
             json_content = json_content[closing + len("</think>") :].lstrip()
         try:
-            parsed = json.loads(json_content)
-        except ValueError:
+            if document_schema is None:
+                parsed = json.loads(json_content)
+            else:
+                # Thinking is explicitly disabled. Only final content is
+                # parsed; separate reasoning fields are never copied out.
+                # Duplicate keys and non-JSON constants must not be repaired
+                # into a seemingly valid closed Schema instance.
+                parsed = json.loads(
+                    json_content,
+                    object_pairs_hook=_unique_json_object,
+                    parse_constant=_reject_json_constant,
+                )
+        except (ValueError, RecursionError):
             raise ModelProviderError(
                 error_code=PROTOCOL,
                 message="Chat completion content is not valid JSON.",
@@ -603,6 +668,12 @@ class OpenAICompatibleAdapter:
                 message="Chat completion JSON must be an object.",
                 retryable=False,
             )
+        if document_schema is not None and not document_schema.accepts(parsed):
+            raise ModelProviderError(
+                error_code=PROTOCOL,
+                message="Structured chat completion violates its response Schema.",
+                retryable=False,
+            )
         return parsed
 
     async def generate_json(
@@ -612,6 +683,7 @@ class OpenAICompatibleAdapter:
         model: str,
         messages: list[dict[str, Any]],
         parameters: dict[str, Any] | None = None,
+        document_schema: DocumentAnswerSchema | None = None,
         bearer_token: str | None = None,
         timeout_ms: int = _DEFAULT_TIMEOUT_MS,
     ) -> dict[str, Any]:
@@ -650,10 +722,34 @@ class OpenAICompatibleAdapter:
 
         api_root = normalize_openai_compatible_root(base_url)
         url = join_api_path(api_root, "chat/completions")
+        if document_schema is not None:
+            if (
+                not self._enable_document_schema
+                or type(document_schema) is not DocumentAnswerSchema
+                or parameters is not None
+                or not _is_modelops_origin(base_url)
+                or not _is_modelops_origin(url)
+                or urlsplit(url).path != "/v1/chat/completions"
+            ):
+                raise ModelProviderError(
+                    error_code=PROTOCOL,
+                    message="Document Schema transport is unavailable or invalid.",
+                    retryable=False,
+                )
+            # Explicit, server-owned request contract. The Gateway must still
+            # prove and authorize the exact route before future activation.
+            body = self._merge_chat_parameters(
+                model=model,
+                messages=messages,
+                parameters={"temperature": 0.0, "max_tokens": DOCUMENT_GENERATION_TOKENS},
+            )
+            body["response_format"] = document_schema.response_format()
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+        else:
+            body = self._merge_chat_parameters(
+                model=model, messages=messages, parameters=parameters
+            )
         headers = self._auth_headers(bearer_token, base_url=base_url, request_url=url)
-        body = self._merge_chat_parameters(
-            model=model, messages=messages, parameters=parameters
-        )
         logger.info(
             "model_provider chat_completions model=%s message_count=%s",
             model,
@@ -666,5 +762,17 @@ class OpenAICompatibleAdapter:
             timeout_ms=timeout_ms,
             json_body=body,
         )
-        payload = self._parse_json(response)
-        return self._parse_chat_json_content(payload)
+        if document_schema is not None:
+            try:
+                payload = response.json(
+                    object_pairs_hook=_unique_json_object,
+                    parse_constant=_reject_json_constant,
+                )
+            except (ValueError, RecursionError):
+                raise ModelProviderError(
+                    error_code=PROTOCOL,
+                    message="Structured chat completion envelope is not valid JSON.",
+                    retryable=False,
+                ) from None
+            return self._parse_chat_json_content(payload, document_schema=document_schema)
+        return self._parse_chat_json_content(self._parse_json(response))

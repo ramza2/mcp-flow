@@ -21,6 +21,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.model_provider.client import LLMConnectionTarget, ModelProviderClient
 from app.model_provider.errors import PROTOCOL, ModelProviderError
+from app.model_provider.structured_output import (
+    COMMAND_REFERENCE_ID,
+    DOCUMENT_GENERATION_TOKENS,
+    DOCUMENT_MAX_BLOCKS,
+    DOCUMENT_MAX_REFERENCES,
+    DocumentAnswerSchema,
+)
 from app.models.agent import AgentVersion
 from app.models.conversation import AgentRequest, Conversation, ConversationMessage
 from app.repositories.llm_profile import LLMProfileRepository
@@ -39,20 +46,21 @@ logger = logging.getLogger(__name__)
 
 _MAX_BODY_CHARS = 1_500
 _MAX_ANSWER_CHARS = 2_400
-_MAX_GENERATION_TOKENS = 1_024
+_MAX_GENERATION_TOKENS = DOCUMENT_GENERATION_TOKENS
 _MAX_EVIDENCE_BYTES = CHAT_EVIDENCE_MAX_BYTES
 # Do not reuse historical answers produced before source validation.
 _ANSWER_KIND = "AGENT_RUN_GROUNDED_ANSWER_V2"
 _ANSWER_POLICY = "MCP-ANS-08D"
+_SCHEMA_ANSWER_POLICY = "MCP-ANS-08E"
 _MAX_SOURCES = 3
 _MAX_SOURCE_SECTION_CHARS = 850
 _MAX_SOURCE_URL_CHARS = 400
 _MAX_SOURCE_TITLE_CHARS = 120
 _MAX_COMMAND_EXAMPLES = 12
 # Request-local display references, not execution bindings or authorization.
-_MAX_COMMAND_REFERENCES = 12
-_MAX_DOCUMENT_BLOCKS = 48
-_COMMAND_REFERENCE_ID = re.compile(r"cmd_[0-9]{2}", re.ASCII)
+_MAX_COMMAND_REFERENCES = DOCUMENT_MAX_REFERENCES
+_MAX_DOCUMENT_BLOCKS = DOCUMENT_MAX_BLOCKS
+_COMMAND_REFERENCE_ID = COMMAND_REFERENCE_ID
 _COMMAND_REFERENCE = re.compile(r"\[\[(cmd_[0-9]{2})\]\]", re.ASCII)
 _REFERENCE_LIKE = re.compile(r"\[\[|\]\]|cmd_", re.IGNORECASE)
 # Conservative detection of directly model-authored option invocations.
@@ -1113,7 +1121,13 @@ class AgentRunAnswerComposer:
         session: AsyncSession,
         *,
         model_provider: ModelProviderClient | None = None,
+        enable_document_schema: bool = False,
     ) -> None:
+        if enable_document_schema and model_provider is None:
+            raise ValueError("Document Schema requires explicit provider injection.")
+        # Deliberately not wired to the API, environment or model profile.
+        # Enable only after a separately approved Gateway route proof.
+        self._enable_document_schema = enable_document_schema
         self._session = session
         self._provider = model_provider
 
@@ -1193,16 +1207,31 @@ class AgentRunAnswerComposer:
 
         provider = self._provider or ModelProviderClient()
         failure_reason: str | None = None
+        document_schema = (
+            DocumentAnswerSchema(tuple(_command_reference_catalog(context.command_examples)))
+            if self._enable_document_schema and result.document_search else None
+        )
         try:
-            payload = await provider.generate_json(
-                target,
-                messages=messages,
-                parameters={"temperature": 0.0, "max_tokens": _MAX_GENERATION_TOKENS},
-            )
-            text, failure_reason = _validate_model_answer(
-                payload, context=context, request_id=agent_request_id,
-                document_search=result.document_search,
-            )
+            if document_schema is None:
+                payload = await provider.generate_json(
+                    target,
+                    messages=messages,
+                    parameters={"temperature": 0.0, "max_tokens": _MAX_GENERATION_TOKENS},
+                )
+            else:
+                payload = await provider.generate_json(
+                    target, messages=messages, document_schema=document_schema,
+                )
+            # Also check when an injected provider is used. A Schema-valid
+            # instance is *not* a grounded answer; the original renderer and
+            # all its semantic/security gates remain mandatory.
+            if document_schema is not None and not document_schema.accepts(payload):
+                text, failure_reason = None, "MODEL_RESPONSE_SHAPE_INVALID"
+            else:
+                text, failure_reason = _validate_model_answer(
+                    payload, context=context, request_id=agent_request_id,
+                    document_search=result.document_search,
+                )
             answer = _with_references(
                 text, result, source_section=context.source_section,
             ) if text is not None else None
@@ -1253,7 +1282,13 @@ class AgentRunAnswerComposer:
                 conversation_id=request.conversation_id,
                 owner_id=requester_id,
                 role="ASSISTANT",
-                content={"kind": _ANSWER_KIND, "text": answer, "answer_policy": _ANSWER_POLICY},
+                content={
+                    "kind": _ANSWER_KIND,
+                    "text": answer,
+                    "answer_policy": (
+                        _SCHEMA_ANSWER_POLICY if document_schema is not None else _ANSWER_POLICY
+                    ),
+                },
                 content_text=answer,
                 agent_request_id=agent_request_id,
                 execution_id=result.execution_id,
