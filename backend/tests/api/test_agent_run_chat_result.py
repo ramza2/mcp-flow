@@ -546,6 +546,7 @@ async def test_chat_result_rejects_http_200_content_without_pets_projection(
     "ticket", "large_docs", "large_docs_fake_url", "large_docs_model_error",
     "empty_docs", "invalid_large_docs", "docs_late_command", "docs_ungrounded_command",
     "docs_source_absence_footer", "docs_source_contradiction", "docs_multi_command",
+    "docs_unknown_reference",
     "failed_step", "failed_upstream", "oversize",
 ])
 @pytest.mark.asyncio
@@ -598,16 +599,18 @@ async def test_chat_result_composes_generic_schema_declared_tool(
                     + "한글 WSL 개발 환경 문서 " * 60 + "Run wsl --install. Restart."
                 )
             answer_text = (
-                "관리자 PowerShell에서 \x60wsl --install\x60을 실행하고 "
-                "\x60wsl.exe --list --verbose\x60로 확인합니다."
+                "1. 관리자 PowerShell에서 설치합니다.\n`wsl --install`\n"
+                "2. 설치 상태를 확인합니다.\n`wsl.exe --list --verbose`"
             )
+            if case == "docs_source_absence_footer":
+                answer_text += "\n설치 상태를 확인합니다."
             if case == "docs_multi_command":
                 for item in structured["results"]:
                     item["content"] += (
                         " WSL documentation background " * 40
                         + "List available distributions: `wsl --list --online`."
                     )
-                answer_text += " 배포판 목록은 `wsl --list --online`으로 확인합니다."
+                answer_text += "\n3. 배포판 목록을 확인합니다.\n`wsl --list --online`"
         if case == "empty_docs":
             structured["results"] = []
         elif case == "invalid_large_docs":
@@ -764,15 +767,24 @@ async def test_chat_result_composes_generic_schema_declared_tool(
             return {"answer": "공식 출처: https://invented.example/fake"}
         if case == "docs_ungrounded_command":
             return {"answer": "버전 확인: `wsl --list --verbose`"}
+        if case == "docs_unknown_reference":
+            return {"answer": "설치합니다.\n[[cmd_99]]"}
+        model_answer = answer_text
+        if case.startswith("docs_"):
+            catalog = model_inputs[-1]["command_examples"]
+            assert isinstance(catalog, dict)
+            for ref, literal in catalog.items():
+                model_answer = model_answer.replace(f"`{literal}`", f"[[{ref}]]")
+            assert "`" not in model_answer
         if case == "docs_source_absence_footer":
-            return {"answer": answer_text + "\n\n참고 문서 주소가 제공되지 않았습니다."}
+            return {"answer": model_answer + "\n\n참고 문서 주소가 제공되지 않았습니다."}
         if case == "docs_source_contradiction":
-            return {"answer": answer_text + " 참고 문서 주소가 제공되지 않았습니다."}
+            return {"answer": model_answer + "\n추가로 참고 문서 주소가 제공되지 않았습니다."}
         if case == "large_docs_model_error":
             from app.model_provider.errors import ModelProviderError
 
             raise ModelProviderError(error_code="TIMEOUT", message="test failure")
-        return {"answer": answer_text}
+        return {"answer": model_answer}
 
     monkeypatch.setattr(ModelProviderClient, "generate_json", fake_generate)
     answer = await authenticated_db_client.post(
@@ -782,7 +794,7 @@ async def test_chat_result_composes_generic_schema_declared_tool(
     response = answer.json()
     fallback = case in {
         "large_docs_fake_url", "large_docs_model_error", "docs_ungrounded_command",
-        "docs_source_contradiction",
+        "docs_source_contradiction", "docs_unknown_reference",
     }
     assert response["generated"] is not fallback
     if fallback:
@@ -791,6 +803,7 @@ async def test_chat_result_composes_generic_schema_declared_tool(
             "large_docs_model_error": "MODEL_PROVIDER_ERROR",
             "docs_ungrounded_command": "MODEL_ANSWER_COMMAND_UNGROUNDED",
             "docs_source_contradiction": "MODEL_ANSWER_SOURCE_CONTRADICTION",
+            "docs_unknown_reference": "MODEL_ANSWER_COMMAND_UNGROUNDED",
         }[case]
         assert response["fallback_reason"] == expected_reason
         assert "자연어 답변을 생성하지 못했습니다" in response["answer_text"]
@@ -803,6 +816,7 @@ async def test_chat_result_composes_generic_schema_declared_tool(
     else:
         assert response["answer_text"] == answer_text
         assert response["fallback_reason"] is None
+    assert "[[cmd_" not in response["answer_text"]
     assert len(model_inputs) == 1
     evidence = model_inputs[0]["evidence"]
     if large_docs:
