@@ -6,12 +6,15 @@ import json
 import uuid
 
 from app.services.agent_run_answer_composer import (
+    _answer_context,
     _answer_prompt_evidence,
     _answer_validation,
     _build_messages,
+    _command_reference_catalog,
     _evidence_contains_wsl_exe,
     _fallback_text,
     _reference_section,
+    _validate_composed_answer,
     _validated_answer,
     _with_references,
 )
@@ -628,7 +631,7 @@ def test_rel04c_document_answer_persists_without_model_links(monkeypatch, caplog
     assert provider.generate_json.await_count == 1
     assert append.await_count == 1
     assert append.call_args.kwargs["content_text"] == response.answer_text
-    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-08B"
+    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-08C"
     model_payload = json.loads(provider.generate_json.call_args.kwargs["messages"][1]["content"])
     assert url not in json.dumps(model_payload)
     assert "source_echo_removed" in caplog.text
@@ -793,10 +796,13 @@ def test_rel07c_footer_repair_persists_and_reuses_answer_without_retry(monkeypat
         get=AsyncMock(side_effect=[request, SimpleNamespace(llm_profile_id=uuid.uuid4())]),
         commit=AsyncMock(), execute=AsyncMock(),
     )
-    body = "관리자 PowerShell에서 `wsl --install`을 실행합니다."
+    body = "관리자 PowerShell에서 실행합니다.\n`wsl --install`\n설치를 확인합니다."
     footer = "참고 문서 주소가 제공되지 않았습니다."
     provider = SimpleNamespace(generate_json=AsyncMock(
-        return_value={"answer": body + "\n\n" + footer},
+        return_value={
+            "answer": "관리자 PowerShell에서 실행합니다.\n[[cmd_01]]\n설치를 확인합니다.\n\n"
+            + footer,
+        },
     ))
     append = AsyncMock()
     monkeypatch.setattr(ConversationService, "append_message", append)
@@ -811,7 +817,7 @@ def test_rel07c_footer_repair_persists_and_reuses_answer_without_retry(monkeypat
     assert response.answer_text.startswith(body + "\n\n")
     assert response.answer_text.count(url) == 1 and footer not in response.answer_text
     assert append.await_count == 1
-    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-08B"
+    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-08C"
     assert append.call_args.kwargs["content_text"] == response.answer_text
     cached.return_value = SimpleNamespace(content_text=response.answer_text)
     replay = asyncio.run(composer.compose_for_owner(
@@ -946,10 +952,10 @@ def test_rel08d_multiple_distinct_late_commands_are_literal_model_evidence() -> 
         assert _answer_validation(
             {"answer": invalid}, document_search=True, model_evidence=evidence,
         ) == (None, "MODEL_ANSWER_COMMAND_UNGROUNDED")
-    assert "single contiguous evidence fragment" in messages[0]["content"]
-    assert "omit that command" in messages[0]["content"]
+    assert "server-provided command references" in messages[0]["content"]
+    assert "omit the command" in messages[0]["content"]
     generic = _build_messages(question=question, result=replace(result, document_search=False))
-    assert "single contiguous evidence fragment" not in generic[0]["content"]
+    assert "server-provided command references" not in generic[0]["content"]
 
 
 def test_document_excerpt_never_byte_clips_inline_command_or_url() -> None:
@@ -1169,11 +1175,11 @@ def test_document_command_examples_are_literal_generic_and_deduplicated() -> Non
         {"content": content, "url": "https://docs.example.org/install"},
     ]}), document_search=True)
     payload = json.loads(_build_messages(question="client setup", result=result)[1]["content"])
-    assert set(payload["command_examples"]) == {
+    assert set(payload["command_examples"].values()) == {
         "client --inspect", "client --fetch Alpha", "client --fetch Beta", "tool --check --verbose",
     }
     assert len(payload["command_examples"]) == 4
-    assert all(literal in content for literal in payload["command_examples"])
+    assert all(literal in content for literal in payload["command_examples"].values())
     assert "https://" not in json.dumps(payload)
     assert "command_examples" not in json.loads(
         _build_messages(question="client setup", result=replace(
@@ -1193,11 +1199,11 @@ def test_document_command_examples_preserve_three_known_literals() -> None:
         "title": "Install WSL", "content": content, "url": "https://docs.example.org/wsl/install",
     }]}), document_search=True)
     payload = json.loads(_build_messages(question="WSL 설치", result=result)[1]["content"])
-    assert set(payload["command_examples"]) == {
+    assert set(payload["command_examples"].values()) == {
         "wsl --install", "wsl.exe --list --verbose", "wsl --list --online",
     }
     answer = "\n".join(f"{i}. `{cmd}` 실행." for i, cmd in enumerate(
-        payload["command_examples"], 1,
+        payload["command_examples"].values(), 1,
     ))
     assert _answer_validation(
         {"answer": answer}, model_evidence=payload["evidence"],
@@ -1222,7 +1228,7 @@ def test_document_command_examples_do_not_synthesize_partial_or_link_literals() 
     ]
     result = replace(_result(evidence={"results": rows}), document_search=True)
     payload = json.loads(_build_messages(question="client", result=result)[1]["content"])
-    assert payload["command_examples"] == ["client --verify"]
+    assert list(payload["command_examples"].values()) == ["client --verify"]
     assert "https://" not in json.dumps(payload)
 
 
@@ -1240,7 +1246,7 @@ def test_document_command_examples_respect_combined_budget_without_evidence_evic
         result = replace(_result(evidence=evidence), document_search=True)
         payload = json.loads(_build_messages(question="client", result=result)[1]["content"])
         assert payload["evidence"] == evidence
-        examples = payload.get("command_examples", [])
+        examples = payload.get("command_examples", {})
         assert len(examples) <= 12
         if examples:
             assert _utf8_json_size({
@@ -1276,7 +1282,7 @@ def test_document_prompt_and_reference_selection_share_ranked_rows() -> None:
     assert [row["title"] for row in payload["evidence"]["results"]] == [
         "Install Atlas", "Atlas setup", "Atlas setup",
     ]
-    assert payload["command_examples"] == [
+    assert list(payload["command_examples"].values()) == [
         "client --install", "client --setup", "client --verify",
     ]
     section = _reference_section(result, question=question)
@@ -1297,7 +1303,7 @@ def test_document_prompt_excludes_sources_beyond_actual_render_budget() -> None:
     result = replace(_result(evidence={"results": rows}), document_search=True)
     payload = json.loads(_build_messages(question="client", result=result)[1]["content"])
     assert payload["server_reference_count"] == 2
-    assert payload["command_examples"] == ["client --a", "client --b"]
+    assert list(payload["command_examples"].values()) == ["client --a", "client --b"]
     assert len(payload["evidence"]["results"]) == 2
 
 
@@ -1311,7 +1317,7 @@ def test_no_renderable_reference_retains_source_less_evidence() -> None:
     payload = json.loads(_build_messages(question="client", result=result)[1]["content"])
     assert payload["evidence"] == evidence
     assert payload["server_reference_count"] == 0
-    assert payload["command_examples"] == ["client --verify"]
+    assert list(payload["command_examples"].values()) == ["client --verify"]
 
 
 def test_command_gate_diagnostics_distinguish_format_literal_and_boundary(caplog) -> None:
@@ -1381,7 +1387,7 @@ def test_document_composer_rejects_command_from_unselected_row_without_retry(
     assert url in response.answer_text and "charts" not in response.answer_text
     assert provider.generate_json.await_count == 1
     payload = json.loads(provider.generate_json.call_args.kwargs["messages"][1]["content"])
-    assert payload["command_examples"] == ["wsl --install"]
+    assert list(payload["command_examples"].values()) == ["wsl --install"]
     assert "PRIVATE_MODEL_VALUE" not in str(payload)
     assert "literal_not_in_evidence=1" in caplog.text
     assert "PRIVATE_MODEL_VALUE" not in caplog.text + response.answer_text
@@ -1437,8 +1443,10 @@ def test_document_composer_uses_same_selected_evidence_on_success_and_cache(
         get=AsyncMock(side_effect=[request, SimpleNamespace(llm_profile_id=uuid.uuid4())]),
         commit=AsyncMock(), execute=AsyncMock(),
     )
-    body = "1. `wsl --install` 실행."
-    provider = SimpleNamespace(generate_json=AsyncMock(return_value={"answer": body}))
+    body = "1. 설치합니다.\n`wsl --install`"
+    provider = SimpleNamespace(generate_json=AsyncMock(
+        return_value={"answer": "1. 설치합니다.\n[[cmd_01]]"},
+    ))
     composer = AgentRunAnswerComposer(session=session, model_provider=provider)
     cached = AsyncMock(return_value=None)
     monkeypatch.setattr(composer, "_cached", cached)
@@ -1452,9 +1460,9 @@ def test_document_composer_uses_same_selected_evidence_on_success_and_cache(
     assert body in response.answer_text and url in response.answer_text
     assert "charts" not in response.answer_text
     payload = json.loads(provider.generate_json.call_args.kwargs["messages"][1]["content"])
-    assert payload["command_examples"] == ["wsl --install"]
+    assert list(payload["command_examples"].values()) == ["wsl --install"]
     assert "charts" not in str(payload)
-    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-08B"
+    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-08C"
     cached.return_value = SimpleNamespace(content_text=response.answer_text)
     replay = asyncio.run(composer.compose_for_owner(
         agent_request_id=result.agent_request_id, requester_id=owner,
@@ -1469,8 +1477,6 @@ def test_document_composer_uses_same_selected_evidence_on_success_and_cache(
 
 def test_related_unlinked_excerpt_retains_novel_command_without_attributing_url() -> None:
     from dataclasses import replace
-
-    from app.services.agent_run_answer_composer import _answer_context
 
     url = "https://docs.example.org/atlas/install"
     title = "Install Atlas on Linux"
@@ -1497,7 +1503,9 @@ def test_related_unlinked_excerpt_retains_novel_command_without_attributing_url(
     assert payload["evidence"]["results"] == [
         {"title": title, "content": linked["content"]}, unlinked,
     ]
-    assert payload["command_examples"] == ["client --install", "client --inspect --verbose"]
+    assert list(payload["command_examples"].values()) == [
+        "client --install", "client --inspect --verbose",
+    ]
     assert "문서 주소가 확인되지 않았으며" in context.source_section
     assert context.source_section.count(url) == 1 and "charts" not in context.source_section
     assert "https://" not in json.dumps(payload)
@@ -1511,8 +1519,6 @@ def test_related_unlinked_excerpt_retains_novel_command_without_attributing_url(
 
 def test_unlinked_same_title_is_not_enough_without_query_relevance_or_novel_command() -> None:
     from dataclasses import replace
-
-    from app.services.agent_run_answer_composer import _answer_context
 
     linked = {"title": "Atlas setup", "url": "https://docs.example.org/atlas/setup",
               "content": "`client --setup`."}
@@ -1536,8 +1542,6 @@ def test_unlinked_same_title_is_not_enough_without_query_relevance_or_novel_comm
 
 def test_unlinked_excludes_valid_but_unrendered_url_and_nested_link_field() -> None:
     from dataclasses import replace
-
-    from app.services.agent_run_answer_composer import _answer_context
 
     title = "Atlas setup"
     linked = {"title": title, "url": "https://docs.example.org/atlas/setup",
@@ -1573,7 +1577,9 @@ def test_unlinked_never_evicts_existing_evidence_or_exceeds_limit_and_budget() -
     assert context.unlinked_document_rows == (2, 3)
     assert context.command_examples == ["client --setup", "client --check0", "client --check1"]
     assert _utf8_json_size({
-        "evidence": context.model_evidence, "command_examples": context.command_examples,
+        "evidence": context.model_evidence, "command_examples": _command_reference_catalog(
+            context.command_examples,
+        ),
         "unlinked_document_rows": context.unlinked_document_rows,
     }) <= CHAT_EVIDENCE_MAX_BYTES
     # Extra source notice would not fit. Do not displace any rendered source.
@@ -1627,8 +1633,6 @@ def test_literal_extractor_rejects_ambiguous_boundaries_and_partial_code_blocks(
 def test_rel11a_three_literal_regression_and_existing_output_controls() -> None:
     from dataclasses import replace
 
-    from app.services.agent_run_answer_composer import _answer_context
-
     title = "Install WSL on Windows"
     url = "https://docs.example.org/windows/wsl/install"
     rows = [
@@ -1671,8 +1675,6 @@ def test_rel11a_three_literal_regression_and_existing_output_controls() -> None:
 def test_unlinked_candidate_requires_literal_in_original_and_projected_field() -> None:
     from dataclasses import replace
 
-    from app.services.agent_run_answer_composer import _answer_context
-
     title = "Atlas setup"
     rows = [
         {"title": title, "url": "https://docs.example.org/atlas/setup",
@@ -1689,8 +1691,6 @@ def test_unlinked_candidate_requires_literal_in_original_and_projected_field() -
 
 def test_projection_to_mixed_document_context_preserves_exact_safe_literals() -> None:
     from dataclasses import replace
-
-    from app.services.agent_run_answer_composer import _answer_context
 
     title = "Install WSL on Windows"
     rows = [
@@ -1756,8 +1756,10 @@ def test_mixed_document_compose_uses_disclosed_context_once_and_reuses_cache(mon
         get=AsyncMock(side_effect=[request, SimpleNamespace(llm_profile_id=uuid.uuid4())]),
         commit=AsyncMock(), execute=AsyncMock(),
     )
-    body = "1. `wsl --install` 실행.\n2. `wsl.exe --list --verbose` 실행."
-    provider = SimpleNamespace(generate_json=AsyncMock(return_value={"answer": body}))
+    body = "1. 설치합니다.\n`wsl --install`\n2. 확인합니다.\n`wsl.exe --list --verbose`"
+    provider = SimpleNamespace(generate_json=AsyncMock(
+        return_value={"answer": "1. 설치합니다.\n[[cmd_01]]\n2. 확인합니다.\n[[cmd_02]]"},
+    ))
     composer = AgentRunAnswerComposer(session=session, model_provider=provider)
     cached = AsyncMock(return_value=None)
     monkeypatch.setattr(composer, "_cached", cached)
@@ -1773,8 +1775,10 @@ def test_mixed_document_compose_uses_disclosed_context_once_and_reuses_cache(mon
     assert "표시된 참고 출처에 귀속하지 않습니다" in response.answer_text
     payload = json.loads(provider.generate_json.call_args.kwargs["messages"][1]["content"])
     assert payload["unlinked_document_rows"] == [2]
-    assert payload["command_examples"] == ["wsl --install", "wsl.exe --list --verbose"]
-    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-08B"
+    assert list(payload["command_examples"].values()) == [
+        "wsl --install", "wsl.exe --list --verbose",
+    ]
+    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-08C"
     assert append.call_args.kwargs["content_text"] == response.answer_text
     cached.return_value = SimpleNamespace(content_text=response.answer_text)
     replay = asyncio.run(composer.compose_for_owner(
@@ -1782,3 +1786,237 @@ def test_mixed_document_compose_uses_disclosed_context_once_and_reuses_cache(mon
     ))
     assert replay.from_cache and replay.answer_text == response.answer_text
     assert provider.generate_json.await_count == 1 and append.await_count == 1
+
+
+# MCP-ANS-08C: synthetic regressions for the observed REL-11D-R1 failures.
+# The rejected provider output was not retained; no raw model replay is claimed.
+def _reference_fixture():
+    from dataclasses import replace
+
+    title = "Install WSL on Windows"
+    linked = {"title": title, "url": "https://docs.example.org/wsl/install",
+              "content": "Run wsl --install. Use `wsl --list --online`."}
+    unlinked = {"title": title, "content": "```shell\nwsl.exe --list --verbose\n```"}
+    excluded = {"title": "CUDA graphics", "url": "https://docs.example.org/cuda",
+                "content": "`client --unrelated`."}
+    result = replace(_result(evidence={"results": [linked, unlinked, excluded]}),
+                     document_search=True)
+    question = "Windows WSL 설치"
+    return result, question, _answer_context(question, result)
+
+
+def test_reference_catalog_renders_three_grounded_commands_deterministically() -> None:
+    result, question, context = _reference_fixture()
+    payload = json.loads(_build_messages(question=question, result=result,
+                                        context=context)[1]["content"])
+    catalog = payload["command_examples"]
+    assert catalog == {
+        "cmd_01": "wsl --install",
+        "cmd_02": "wsl --list --online",
+        "cmd_03": "wsl.exe --list --verbose",
+    }
+    assert payload["unlinked_document_rows"] == [2]
+    assert payload["server_reference_count"] == 1
+    assert "CUDA" not in json.dumps(payload)
+    assert "cuda" not in context.source_section
+    assert "표시된 참고 출처에 귀속하지 않습니다" in context.source_section
+    raw = "1. 설치합니다.\n[[cmd_01]]\n2. 확인합니다.\n[[cmd_03]]\n3. 목록을 봅니다.\n[[cmd_02]]"
+    expected = (
+        "1. 설치합니다.\n`wsl --install`\n2. 확인합니다.\n"
+        "`wsl.exe --list --verbose`\n3. 목록을 봅니다.\n`wsl --list --online`"
+    )
+    for _ in range(2):
+        assert _validate_composed_answer(
+            {"answer": raw}, context=context, document_search=True,
+        ) == (expected, None)
+    assert _with_references(expected, result, source_section=context.source_section).count(
+        "https://docs.example.org/wsl/install",
+    ) == 1
+    assert result.safe_evidence["results"][-1]["title"] == "CUDA graphics"
+
+
+def test_reference_catalog_generic_exact_case_order_and_arguments() -> None:
+    from dataclasses import replace
+
+    result = replace(_result(evidence={"content": (
+        "Use `Tool --Fetch Alpha --verbose`. Use `tool --fetch Beta`. "
+        "Again `Tool --Fetch Alpha --verbose`."
+    )}), document_search=True)
+    context = _answer_context("fetch", result)
+    assert _command_reference_catalog(context.command_examples) == {
+        "cmd_01": "Tool --Fetch Alpha --verbose", "cmd_02": "tool --fetch Beta",
+    }
+    assert _validate_composed_answer(
+        {"answer": "먼저 확인합니다.\n  [[cmd_02]]\t\n[[cmd_01]]"},
+        context=context, document_search=True,
+    ) == ("먼저 확인합니다.\n`tool --fetch Beta`\n`Tool --Fetch Alpha --verbose`", None)
+
+
+def test_reference_rejects_unknown_forged_and_malformed_ids(caplog) -> None:
+    import logging
+
+    _, _, context = _reference_fixture()
+    invalid = (
+        "[[cmd_00]]", "[[cmd_04]]", "[[cmd_99]]", "[[cmd_01_PRIVATE_VALUE]]",
+        "[[CMD_01]]", "[[cmd_1]]", "[[cmd_01 ]]",
+        "［［cmd_01］］", "[[cmd_０１]]", "cmd_01", "[[cmd_01]",
+        "`[[cmd_01]]`", "1. [[cmd_01]]", "[[cmd_01]].",
+        "[[cmd_01]] --extra", "[[cmd_01]][[cmd_02]]", "[[[cmd_01]]]",
+    )
+    with caplog.at_level(logging.INFO):
+        for raw in invalid:
+            assert _validate_composed_answer(
+                {"answer": raw}, context=context, document_search=True,
+                request_id=uuid.uuid4(),
+            ) == (None, "MODEL_ANSWER_COMMAND_UNGROUNDED"), raw
+    assert "category=UNKNOWN_ID" in caplog.text and "category=FORMAT" in caplog.text
+    for private in ("PRIVATE_VALUE", "[[cmd_", "wsl --install"):
+        assert private not in caplog.text
+
+
+def test_reference_rejects_code_context_and_over_limit() -> None:
+    _, _, context = _reference_fixture()
+    for raw in (
+        "```sh\n[[cmd_01]]\n```", "~~~\n[[cmd_01]]\n~~~",
+        "`\n[[cmd_01]]\n`", "\n".join(["[[cmd_01]]"] * 13),
+    ):
+        assert _validate_composed_answer(
+            {"answer": raw}, context=context, document_search=True,
+        ) == (None, "MODEL_ANSWER_COMMAND_UNGROUNDED")
+
+
+def test_reference_rejects_model_authored_direct_options_without_new_exception(caplog) -> None:
+    import logging
+
+    _, _, context = _reference_fixture()
+    cases = (
+        "wsl --install.", "`wsl --unknown`", "`wsl --install`",
+        "client --unknown", "client\n--verify", "--verify",
+        "[[cmd_01]]\n--unknown", "client --verify\n[[cmd_01]]",
+    )
+    with caplog.at_level(logging.INFO):
+        for raw in cases:
+            assert _validate_composed_answer(
+                {"answer": raw}, context=context, document_search=True,
+                request_id=uuid.uuid4(),
+            ) == (None, "MODEL_ANSWER_COMMAND_UNGROUNDED"), raw
+    assert "code_format_or_boundary=1" in caplog.text
+    assert "literal_not_in_evidence=1" in caplog.text
+    assert "category=DIRECT_OPTION" in caplog.text
+
+
+def test_reference_empty_catalog_and_non_document_contract() -> None:
+    from dataclasses import replace
+
+    result = replace(_result(evidence={"content": "Install the package."}), document_search=True)
+    context = _answer_context("install", result)
+    assert not context.command_examples
+    assert "command_examples" not in json.loads(_build_messages(
+        question="install", result=result, context=context,
+    )[1]["content"])
+    assert _validate_composed_answer(
+        {"answer": "[[cmd_01]]"}, context=context, document_search=True,
+    ) == (None, "MODEL_ANSWER_COMMAND_UNGROUNDED")
+    assert _validate_composed_answer(
+        {"answer": "패키지를 설치합니다."}, context=context, document_search=True,
+    ) == ("패키지를 설치합니다.", None)
+    raw = {"answer": "`client --verify`"}
+    assert _validate_composed_answer(
+        raw, context=context, document_search=False,
+    ) == _answer_validation(raw)
+
+
+def test_reference_rendered_body_still_passes_all_original_security_gates() -> None:
+    _, _, context = _reference_fixture()
+    for raw, reason in (
+        ("[[cmd_01]]\nhttps://invented.example/a", "MODEL_ANSWER_LINK_REJECTED"),
+        ("[[cmd_01]]\n<script>bad</script>", "MODEL_ANSWER_LINK_REJECTED"),
+        ("[[cmd_01]]\n추가로 참고 문서 주소가 제공되지 않았습니다.",
+         "MODEL_ANSWER_SOURCE_CONTRADICTION"),
+        ("[[cmd_01]]\n[REDACTED]", "MODEL_ANSWER_REDACTED"),
+        ("[[cmd_01]]\n[TRUNCATED]", "MODEL_ANSWER_REDACTED"),
+        ("[[cmd_01]]\nA\x00B", "MODEL_ANSWER_CONTROL_CHARACTER"),
+        ("A" * 1500 + "\n[[cmd_01]]", "MODEL_ANSWER_TOO_LONG"),
+        ("A" * 1480 + "\n[[cmd_03]]", "MODEL_ANSWER_TOO_LONG"),
+    ):
+        assert _validate_composed_answer(
+            {"answer": raw}, context=context, document_search=True,
+        ) == (None, reason), raw[-80:]
+    assert _validate_composed_answer(
+        {"answer": "[[cmd_01]]", "command_examples": {"cmd_01": "evil"}},
+        context=context, document_search=True,
+    ) == (None, "MODEL_RESPONSE_SHAPE_INVALID")
+
+
+def test_reference_budget_accounts_for_serialized_id_overhead() -> None:
+    from dataclasses import replace
+
+    from app.services.agent_run_chat_result import _utf8_json_size
+
+    literal = "client --validate"
+    evidence = {"content": f"`{literal}`.", "description": ""}
+    cost = _utf8_json_size({
+        "evidence": evidence, "command_examples": {"cmd_01": literal},
+    })
+    evidence["description"] = "x" * (CHAT_EVIDENCE_MAX_BYTES - cost)
+    result = replace(_result(evidence=evidence), document_search=True)
+    context = _answer_context("validate", result)
+    assert context.command_examples == [literal]
+    assert context.model_evidence == evidence
+    evidence = {**evidence, "description": evidence["description"] + "x"}
+    context = _answer_context("validate", replace(result, safe_evidence=evidence))
+    assert not context.command_examples
+    assert context.model_evidence == evidence
+
+
+def test_reference_unknown_id_falls_back_without_persistence_or_retry(monkeypatch, caplog) -> None:
+    import asyncio
+    import logging
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.services.agent_run_answer_composer import AgentRunAnswerComposer
+    from app.services.agent_run_chat_result import AgentRunChatResultService
+    from app.services.conversation import ConversationService
+
+    result, question, context = _reference_fixture()
+    monkeypatch.setattr(
+        AgentRunChatResultService, "get_for_owner", AsyncMock(return_value=result),
+    )
+    profile = SimpleNamespace(
+        provider="OPENAI_COMPATIBLE", model="test", base_url="https://llm.test/v1",
+        credential_secret_id=None, request_timeout_ms=60_000,
+    )
+    monkeypatch.setattr(
+        "app.services.agent_run_answer_composer.LLMProfileRepository.get",
+        AsyncMock(return_value=profile),
+    )
+    request = SimpleNamespace(
+        agent_version_id=uuid.uuid4(), raw_request_text=question, conversation_id=uuid.uuid4(),
+    )
+    session = SimpleNamespace(
+        get=AsyncMock(side_effect=[request, SimpleNamespace(llm_profile_id=uuid.uuid4())]),
+        commit=AsyncMock(), execute=AsyncMock(),
+    )
+    provider = SimpleNamespace(generate_json=AsyncMock(
+        return_value={"answer": "설치합니다.\n[[cmd_01]]\n[[cmd_99]]"},
+    ))
+    append = AsyncMock()
+    monkeypatch.setattr(ConversationService, "append_message", append)
+    composer = AgentRunAnswerComposer(session=session, model_provider=provider)
+    cached = AsyncMock(return_value=None)
+    monkeypatch.setattr(composer, "_cached", cached)
+    with caplog.at_level(logging.INFO):
+        response = asyncio.run(composer.compose_for_owner(
+            agent_request_id=result.agent_request_id, requester_id=uuid.uuid4(),
+        ))
+    assert not response.generated and not response.from_cache
+    assert response.fallback_reason == "MODEL_ANSWER_COMMAND_UNGROUNDED"
+    assert response.answer_text == _fallback_text(result, source_section=context.source_section)
+    assert "cmd_99" not in response.answer_text + caplog.text
+    assert "wsl --install" not in response.answer_text + caplog.text
+    assert "category=UNKNOWN_ID" in caplog.text
+    provider.generate_json.assert_awaited_once()
+    append.assert_not_awaited()
+    session.execute.assert_not_awaited()
+    cached.assert_awaited_once()
