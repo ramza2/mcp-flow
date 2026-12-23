@@ -546,7 +546,7 @@ async def test_chat_result_rejects_http_200_content_without_pets_projection(
     "ticket", "large_docs", "large_docs_fake_url", "large_docs_model_error",
     "empty_docs", "invalid_large_docs", "docs_late_command", "docs_ungrounded_command",
     "docs_source_absence_footer", "docs_source_contradiction", "docs_multi_command",
-    "docs_unknown_reference",
+    "docs_unknown_reference", "docs_legacy_shape", "docs_forged_text_ref", "docs_code_context",
     "failed_step", "failed_upstream", "oversize",
 ])
 @pytest.mark.asyncio
@@ -766,25 +766,40 @@ async def test_chat_result_composes_generic_schema_declared_tool(
         if case == "large_docs_fake_url":
             return {"answer": "공식 출처: https://invented.example/fake"}
         if case == "docs_ungrounded_command":
-            return {"answer": "버전 확인: `wsl --list --verbose`"}
+            return {"blocks": [{"type": "text", "text": "버전 확인: wsl --list --verbose"}]}
         if case == "docs_unknown_reference":
-            return {"answer": "설치합니다.\n[[cmd_99]]"}
-        model_answer = answer_text
+            return {"blocks": [{"type": "command_ref", "id": "cmd_99"}]}
+        if case == "docs_legacy_shape":
+            return {"answer": "설치합니다.\n[[cmd_01]]"}
+        if case == "docs_forged_text_ref":
+            return {"blocks": [{"type": "text", "text": "설치합니다.\n[[cmd_01]]"}]}
+        if case == "docs_code_context":
+            return {"blocks": [
+                {"type": "text", "text": "```powershell"},
+                {"type": "command_ref", "id": "cmd_01"},
+                {"type": "text", "text": "```"},
+            ]}
         if case.startswith("docs_"):
             catalog = model_inputs[-1]["command_examples"]
             assert isinstance(catalog, dict)
-            for ref, literal in catalog.items():
-                model_answer = model_answer.replace(f"`{literal}`", f"[[{ref}]]")
-            assert "`" not in model_answer
-        if case == "docs_source_absence_footer":
-            return {"answer": model_answer + "\n\n참고 문서 주소가 제공되지 않았습니다."}
-        if case == "docs_source_contradiction":
-            return {"answer": model_answer + "\n추가로 참고 문서 주소가 제공되지 않았습니다."}
+            refs = {f"`{literal}`": ref for ref, literal in catalog.items()}
+            blocks = []
+            for line in answer_text.splitlines():
+                if line in refs:
+                    blocks.append({"type": "command_ref", "id": refs[line]})
+                else:
+                    assert "`" not in line
+                    blocks.append({"type": "text", "text": line})
+            if case == "docs_source_absence_footer":
+                blocks.append({"type": "text", "text": "\n참고 문서 주소가 제공되지 않았습니다."})
+            if case == "docs_source_contradiction":
+                blocks.append({"type": "text", "text": "추가로 참고 문서 주소가 제공되지 않았습니다."})
+            return {"blocks": blocks}
         if case == "large_docs_model_error":
             from app.model_provider.errors import ModelProviderError
 
             raise ModelProviderError(error_code="TIMEOUT", message="test failure")
-        return {"answer": model_answer}
+        return {"answer": answer_text}
 
     monkeypatch.setattr(ModelProviderClient, "generate_json", fake_generate)
     answer = await authenticated_db_client.post(
@@ -794,7 +809,8 @@ async def test_chat_result_composes_generic_schema_declared_tool(
     response = answer.json()
     fallback = case in {
         "large_docs_fake_url", "large_docs_model_error", "docs_ungrounded_command",
-        "docs_source_contradiction", "docs_unknown_reference",
+        "docs_source_contradiction", "docs_unknown_reference", "docs_legacy_shape",
+        "docs_forged_text_ref", "docs_code_context",
     }
     assert response["generated"] is not fallback
     if fallback:
@@ -804,6 +820,9 @@ async def test_chat_result_composes_generic_schema_declared_tool(
             "docs_ungrounded_command": "MODEL_ANSWER_COMMAND_UNGROUNDED",
             "docs_source_contradiction": "MODEL_ANSWER_SOURCE_CONTRADICTION",
             "docs_unknown_reference": "MODEL_ANSWER_COMMAND_UNGROUNDED",
+            "docs_legacy_shape": "MODEL_RESPONSE_SHAPE_INVALID",
+            "docs_forged_text_ref": "MODEL_ANSWER_COMMAND_UNGROUNDED",
+            "docs_code_context": "MODEL_ANSWER_COMMAND_UNGROUNDED",
         }[case]
         assert response["fallback_reason"] == expected_reason
         assert "자연어 답변을 생성하지 못했습니다" in response["answer_text"]
@@ -816,7 +835,7 @@ async def test_chat_result_composes_generic_schema_declared_tool(
     else:
         assert response["answer_text"] == answer_text
         assert response["fallback_reason"] is None
-    assert "[[cmd_" not in response["answer_text"]
+    assert "cmd_" not in response["answer_text"]
     assert len(model_inputs) == 1
     evidence = model_inputs[0]["evidence"]
     if large_docs:
