@@ -8,12 +8,11 @@ import os
 from unittest.mock import patch
 
 import httpx
-from jsonschema import Draft202012Validator
-
 from app.model_provider.client import LLMConnectionTarget, ModelProviderClient
 from app.model_provider.errors import HTTP, PROTOCOL, ModelProviderError
 from app.model_provider.openai_compatible import OpenAICompatibleAdapter
 from app.model_provider.structured_output import DocumentAnswerSchema
+from jsonschema import Draft202012Validator
 
 _GATEWAY = "https://modelops-gateway.openlink.kr/v1"
 _MESSAGES = [{"role": "user", "content": "synthetic evidence only"}]

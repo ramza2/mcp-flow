@@ -2464,7 +2464,6 @@ def test_schema_composer_actual_facade_mocktransport_single_generation(monkeypat
     from unittest.mock import patch
 
     import httpx
-
     from app.model_provider.client import ModelProviderClient
 
     result, question, _ = _reference_fixture()
