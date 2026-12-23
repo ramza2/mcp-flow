@@ -2209,3 +2209,290 @@ def test_structured_preserves_existing_security_and_limits() -> None:
         {"blocks": [_structured_ref("cmd_01")] * 12},
         context=context, document_search=True,
     )[1] is None
+
+
+# MCP-ANS-08E: explicitly opted-in synthetic provider only; no operational
+# caller opts in. All previous tests keep exercising the JSON Object path.
+def _schema_composer_fixture(monkeypatch, result, question, provider, *, enabled=True):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.services.agent_run_answer_composer import AgentRunAnswerComposer
+    from app.services.agent_run_chat_result import AgentRunChatResultService
+    from app.services.conversation import ConversationService
+
+    owner = uuid.uuid4()
+    owner_check = AsyncMock(return_value=result)
+    monkeypatch.setattr(AgentRunChatResultService, "get_for_owner", owner_check)
+    profile = SimpleNamespace(
+        provider="OPENAI_COMPATIBLE", model="synthetic-model",
+        base_url="https://modelops-gateway.openlink.kr/v1",
+        credential_secret_id=None, request_timeout_ms=60_000,
+    )
+    monkeypatch.setattr(
+        "app.services.agent_run_answer_composer.LLMProfileRepository.get",
+        AsyncMock(return_value=profile),
+    )
+    request = SimpleNamespace(
+        agent_version_id=uuid.uuid4(), raw_request_text=question, conversation_id=uuid.uuid4(),
+    )
+    session = SimpleNamespace(
+        get=AsyncMock(side_effect=[request, SimpleNamespace(llm_profile_id=uuid.uuid4())]),
+        commit=AsyncMock(), execute=AsyncMock(),
+    )
+    append = AsyncMock()
+    monkeypatch.setattr(ConversationService, "append_message", append)
+    composer = AgentRunAnswerComposer(
+        session=session, model_provider=provider, enable_document_schema=enabled,
+    )
+    cached = AsyncMock(return_value=None)
+    monkeypatch.setattr(composer, "_cached", cached)
+
+    async def compose():
+        return await composer.compose_for_owner(
+            agent_request_id=result.agent_request_id, requester_id=owner,
+        )
+
+    return compose, append, cached, session, owner_check
+
+
+def test_schema_composer_keeps_legacy_contract_by_default(monkeypatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    result, question, _ = _reference_fixture()
+    provider = SimpleNamespace(generate_json=AsyncMock(return_value={
+        "blocks": [_structured_text("설치합니다."), _structured_ref("cmd_01")],
+    }))
+    compose, append, _, _, _ = _schema_composer_fixture(
+        monkeypatch, result, question, provider, enabled=False,
+    )
+    response = asyncio.run(compose())
+    assert response.generated
+    kwargs = provider.generate_json.call_args.kwargs
+    assert "document_schema" not in kwargs
+    assert kwargs["parameters"] == {"temperature": 0.0, "max_tokens": 1024}
+    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-08D"
+
+
+def test_schema_composer_requires_explicit_provider_without_default_activation() -> None:
+    from app.services.agent_run_answer_composer import AgentRunAnswerComposer
+
+    try:
+        AgentRunAnswerComposer(session=None, enable_document_schema=True)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Implicit structured provider was enabled")
+
+
+def test_schema_composer_binds_exact_prompt_catalog_and_preserves_cache(monkeypatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    result, question, context = _reference_fixture()
+    payload = {"blocks": [
+        _structured_text("1. 설치합니다."), _structured_ref("cmd_01"),
+        _structured_text("2. 확인합니다."), _structured_ref("cmd_03"),
+        _structured_text("3. 목록을 확인합니다."), _structured_ref("cmd_02"),
+    ]}
+    provider = SimpleNamespace(generate_json=AsyncMock(return_value=payload))
+    compose, append, cached, _, owner_check = _schema_composer_fixture(
+        monkeypatch, result, question, provider,
+    )
+    response = asyncio.run(compose())
+    assert response.generated and not response.from_cache
+    kwargs = provider.generate_json.call_args.kwargs
+    prompt = json.loads(kwargs["messages"][1]["content"])
+    assert "parameters" not in kwargs
+    assert kwargs["document_schema"].reference_ids == tuple(prompt["command_examples"])
+    assert kwargs["document_schema"].accepts(payload)
+    expected = _validate_model_answer(payload, context=context, document_search=True)[0]
+    assert response.answer_text == _with_references(
+        expected, result, source_section=context.source_section,
+    )
+    assert "cmd_" not in response.answer_text and "CUDA" not in response.answer_text
+    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-08E"
+    assert append.call_args.kwargs["content_text"] == response.answer_text
+    owner_check.assert_awaited_once()
+    cached.return_value = SimpleNamespace(content_text=response.answer_text)
+    replay = asyncio.run(compose())
+    assert replay.from_cache and replay.answer_text == response.answer_text
+    provider.generate_json.assert_awaited_once()
+    append.assert_awaited_once()
+
+
+def test_schema_composer_rejects_schema_invalid_injected_response(monkeypatch, caplog) -> None:
+    import asyncio
+    import logging
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    result, question, context = _reference_fixture()
+    provider = SimpleNamespace(generate_json=AsyncMock(return_value={
+        "blocks": [_structured_text("설치합니다."), _structured_ref("cmd_99")],
+    }))
+    compose, append, cached, session, _ = _schema_composer_fixture(
+        monkeypatch, result, question, provider,
+    )
+    with caplog.at_level(logging.INFO):
+        response = asyncio.run(compose())
+    assert not response.generated and not response.from_cache
+    assert response.fallback_reason == "MODEL_RESPONSE_SHAPE_INVALID"
+    assert response.answer_text == _fallback_text(result, source_section=context.source_section)
+    assert "cmd_99" not in response.answer_text + caplog.text
+    provider.generate_json.assert_awaited_once()
+    append.assert_not_awaited()
+    session.execute.assert_not_awaited()
+    cached.assert_awaited_once()
+
+
+def test_schema_composer_keeps_security_gates_after_schema_acceptance(monkeypatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    result, question, context = _reference_fixture()
+    for blocks in (
+        [_structured_text("미검증 주소 https://evil.example/path")],
+        [_structured_text("참고 출처는 제공되지 않았습니다."), _structured_text("추가 안내")],
+        [_structured_text("직접 실행 tool --forged.")],
+        [_structured_text("설명 [REDACTED]")],
+        [_structured_text("설명\u0000")],
+        [_structured_text("cmd_01")],
+        [_structured_text("설명")] + [_structured_ref("cmd_01")] * 13,
+        [_structured_text(" " * 1501)],
+    ):
+        payload = {"blocks": blocks}
+        _, expected_reason = _validate_model_answer(
+            payload, context=context, document_search=True,
+        )
+        assert expected_reason is not None
+        provider = SimpleNamespace(generate_json=AsyncMock(return_value=payload))
+        compose, append, _, _, _ = _schema_composer_fixture(
+            monkeypatch, result, question, provider,
+        )
+        response = asyncio.run(compose())
+        assert provider.generate_json.call_args.kwargs["document_schema"].accepts(payload)
+        assert not response.generated and response.fallback_reason == expected_reason
+        provider.generate_json.assert_awaited_once()
+        append.assert_not_awaited()
+
+
+def test_schema_composer_no_reference_catalog_is_text_only(monkeypatch) -> None:
+    import asyncio
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    result = replace(_result(evidence={"content": "Install the package."}), document_search=True)
+    provider = SimpleNamespace(generate_json=AsyncMock(return_value={
+        "blocks": [_structured_text("패키지를 설치합니다.")],
+    }))
+    compose, append, _, _, _ = _schema_composer_fixture(
+        monkeypatch, result, "install", provider,
+    )
+    response = asyncio.run(compose())
+    contract = provider.generate_json.call_args.kwargs["document_schema"]
+    assert response.generated and contract.reference_ids == ()
+    assert not contract.accepts({"blocks": [_structured_ref("cmd_01")]})
+    append.assert_awaited_once()
+
+
+def test_schema_composer_preserves_non_document_answer_even_with_opt_in(monkeypatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    result = _result(evidence={"name": "Alpha", "status": "available"})
+    provider = SimpleNamespace(generate_json=AsyncMock(return_value={"answer": "Alpha 조회 완료"}))
+    compose, append, _, _, _ = _schema_composer_fixture(
+        monkeypatch, result, "조회", provider,
+    )
+    response = asyncio.run(compose())
+    assert response.generated
+    assert "document_schema" not in provider.generate_json.call_args.kwargs
+    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-08D"
+
+
+def test_schema_composer_provider_hold_has_no_legacy_retry_or_persistence(monkeypatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.model_provider.errors import HTTP, ModelProviderError
+
+    result, question, context = _reference_fixture()
+    provider = SimpleNamespace(generate_json=AsyncMock(side_effect=ModelProviderError(
+        error_code=HTTP, message="synthetic 503", retryable=True,
+    )))
+    compose, append, _, _, _ = _schema_composer_fixture(
+        monkeypatch, result, question, provider,
+    )
+    response = asyncio.run(compose())
+    assert not response.generated and response.fallback_reason == "MODEL_PROVIDER_ERROR"
+    assert response.answer_text == _fallback_text(result, source_section=context.source_section)
+    provider.generate_json.assert_awaited_once()
+    append.assert_not_awaited()
+
+
+def test_schema_composer_unavailable_evidence_never_calls_provider(monkeypatch) -> None:
+    import asyncio
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    result, question, _ = _reference_fixture()
+    provider = SimpleNamespace(generate_json=AsyncMock())
+    compose, append, cached, session, _ = _schema_composer_fixture(
+        monkeypatch, replace(result, available=False, unavailable_reason="SCHEMA_INVALID"),
+        question, provider,
+    )
+    response = asyncio.run(compose())
+    assert not response.generated and response.fallback_reason == "SCHEMA_INVALID"
+    provider.generate_json.assert_not_awaited()
+    append.assert_not_awaited()
+    cached.assert_not_awaited()
+    session.get.assert_not_awaited()
+
+
+def test_schema_composer_actual_facade_mocktransport_single_generation(monkeypatch) -> None:
+    import asyncio
+    import os
+    from unittest.mock import patch
+
+    import httpx
+    from app.model_provider.client import ModelProviderClient
+
+    result, question, _ = _reference_fixture()
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        body = json.loads(request.content)
+        assert body["response_format"]["type"] == "json_schema"
+        assert body["chat_template_kwargs"] == {"enable_thinking": False}
+        return httpx.Response(200, json={"choices": [{
+            "finish_reason": "stop",
+            "message": {"content": json.dumps({"blocks": [
+                _structured_text("설치합니다."), _structured_ref("cmd_01"),
+            ]})},
+        }]})
+
+    async def run():
+        with patch.dict(os.environ, {"MODELOPS_API_KEY": "", "MODELOPS_CLIENT_KEY": ""}):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+                provider = ModelProviderClient(http=http, enable_document_schema=True)
+                compose, append, _, _, _ = _schema_composer_fixture(
+                    monkeypatch, result, question, provider,
+                )
+                response = await compose()
+                assert response.generated and response.answer_text.startswith(
+                    "설치합니다.\n`wsl --install`",
+                )
+                assert len(calls) == 1
+                assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-08E"
+
+    asyncio.run(run())
