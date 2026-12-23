@@ -15,6 +15,7 @@ from app.services.agent_run_answer_composer import (
     _fallback_text,
     _reference_section,
     _validate_composed_answer,
+    _validate_model_answer,
     _validated_answer,
     _with_references,
 )
@@ -631,7 +632,7 @@ def test_rel04c_document_answer_persists_without_model_links(monkeypatch, caplog
     assert provider.generate_json.await_count == 1
     assert append.await_count == 1
     assert append.call_args.kwargs["content_text"] == response.answer_text
-    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-08C"
+    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-08D"
     model_payload = json.loads(provider.generate_json.call_args.kwargs["messages"][1]["content"])
     assert url not in json.dumps(model_payload)
     assert "source_echo_removed" in caplog.text
@@ -800,8 +801,11 @@ def test_rel07c_footer_repair_persists_and_reuses_answer_without_retry(monkeypat
     footer = "참고 문서 주소가 제공되지 않았습니다."
     provider = SimpleNamespace(generate_json=AsyncMock(
         return_value={
-            "answer": "관리자 PowerShell에서 실행합니다.\n[[cmd_01]]\n설치를 확인합니다.\n\n"
-            + footer,
+            "blocks": [
+                {"type": "text", "text": "관리자 PowerShell에서 실행합니다."},
+                {"type": "command_ref", "id": "cmd_01"},
+                {"type": "text", "text": "설치를 확인합니다.\n\n" + footer},
+            ],
         },
     ))
     append = AsyncMock()
@@ -817,7 +821,7 @@ def test_rel07c_footer_repair_persists_and_reuses_answer_without_retry(monkeypat
     assert response.answer_text.startswith(body + "\n\n")
     assert response.answer_text.count(url) == 1 and footer not in response.answer_text
     assert append.await_count == 1
-    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-08C"
+    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-08D"
     assert append.call_args.kwargs["content_text"] == response.answer_text
     cached.return_value = SimpleNamespace(content_text=response.answer_text)
     replay = asyncio.run(composer.compose_for_owner(
@@ -1374,7 +1378,7 @@ def test_document_composer_rejects_command_from_unselected_row_without_retry(
         commit=AsyncMock(),
     )
     provider = SimpleNamespace(generate_json=AsyncMock(
-        return_value={"answer": "실행: `wsl --PRIVATE_MODEL_VALUE`."},
+        return_value={"blocks": [{"type": "text", "text": "실행: `wsl --PRIVATE_MODEL_VALUE`."}]},
     ))
     composer = AgentRunAnswerComposer(session=session, model_provider=provider)
     monkeypatch.setattr(composer, "_cached", AsyncMock(return_value=None))
@@ -1389,7 +1393,7 @@ def test_document_composer_rejects_command_from_unselected_row_without_retry(
     payload = json.loads(provider.generate_json.call_args.kwargs["messages"][1]["content"])
     assert list(payload["command_examples"].values()) == ["wsl --install"]
     assert "PRIVATE_MODEL_VALUE" not in str(payload)
-    assert "literal_not_in_evidence=1" in caplog.text
+    assert "category=CODE_CONTEXT" in caplog.text
     assert "PRIVATE_MODEL_VALUE" not in caplog.text + response.answer_text
 
 
@@ -1445,7 +1449,10 @@ def test_document_composer_uses_same_selected_evidence_on_success_and_cache(
     )
     body = "1. 설치합니다.\n`wsl --install`"
     provider = SimpleNamespace(generate_json=AsyncMock(
-        return_value={"answer": "1. 설치합니다.\n[[cmd_01]]"},
+        return_value={"blocks": [
+            {"type": "text", "text": "1. 설치합니다."},
+            {"type": "command_ref", "id": "cmd_01"},
+        ]},
     ))
     composer = AgentRunAnswerComposer(session=session, model_provider=provider)
     cached = AsyncMock(return_value=None)
@@ -1462,7 +1469,7 @@ def test_document_composer_uses_same_selected_evidence_on_success_and_cache(
     payload = json.loads(provider.generate_json.call_args.kwargs["messages"][1]["content"])
     assert list(payload["command_examples"].values()) == ["wsl --install"]
     assert "charts" not in str(payload)
-    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-08C"
+    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-08D"
     cached.return_value = SimpleNamespace(content_text=response.answer_text)
     replay = asyncio.run(composer.compose_for_owner(
         agent_request_id=result.agent_request_id, requester_id=owner,
@@ -1758,7 +1765,12 @@ def test_mixed_document_compose_uses_disclosed_context_once_and_reuses_cache(mon
     )
     body = "1. 설치합니다.\n`wsl --install`\n2. 확인합니다.\n`wsl.exe --list --verbose`"
     provider = SimpleNamespace(generate_json=AsyncMock(
-        return_value={"answer": "1. 설치합니다.\n[[cmd_01]]\n2. 확인합니다.\n[[cmd_02]]"},
+        return_value={"blocks": [
+            {"type": "text", "text": "1. 설치합니다."},
+            {"type": "command_ref", "id": "cmd_01"},
+            {"type": "text", "text": "2. 확인합니다."},
+            {"type": "command_ref", "id": "cmd_02"},
+        ]},
     ))
     composer = AgentRunAnswerComposer(session=session, model_provider=provider)
     cached = AsyncMock(return_value=None)
@@ -1778,7 +1790,7 @@ def test_mixed_document_compose_uses_disclosed_context_once_and_reuses_cache(mon
     assert list(payload["command_examples"].values()) == [
         "wsl --install", "wsl.exe --list --verbose",
     ]
-    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-08C"
+    assert append.call_args.kwargs["content"]["answer_policy"] == "MCP-ANS-08D"
     assert append.call_args.kwargs["content_text"] == response.answer_text
     cached.return_value = SimpleNamespace(content_text=response.answer_text)
     replay = asyncio.run(composer.compose_for_owner(
@@ -1999,7 +2011,11 @@ def test_reference_unknown_id_falls_back_without_persistence_or_retry(monkeypatc
         commit=AsyncMock(), execute=AsyncMock(),
     )
     provider = SimpleNamespace(generate_json=AsyncMock(
-        return_value={"answer": "설치합니다.\n[[cmd_01]]\n[[cmd_99]]"},
+        return_value={"blocks": [
+            {"type": "text", "text": "설치합니다."},
+            {"type": "command_ref", "id": "cmd_01"},
+            {"type": "command_ref", "id": "cmd_99"},
+        ]},
     ))
     append = AsyncMock()
     monkeypatch.setattr(ConversationService, "append_message", append)
@@ -2020,3 +2036,176 @@ def test_reference_unknown_id_falls_back_without_persistence_or_retry(monkeypatc
     append.assert_not_awaited()
     session.execute.assert_not_awaited()
     cached.assert_awaited_once()
+
+
+# MCP-ANS-08D: structured provider contract. REL-12D-R1 logged CODE_CONTEXT;
+# its original model output was not stored. These are synthetic regressions.
+def _structured_text(text):
+    return {"type": "text", "text": text}
+
+
+def _structured_ref(ref):
+    return {"type": "command_ref", "id": ref}
+
+
+def test_structured_document_prompt_has_one_unambiguous_contract() -> None:
+    from dataclasses import replace
+
+    result, question, context = _reference_fixture()
+    messages = _build_messages(question=question, result=result, context=context)
+    prompt = messages[0]["content"]
+    assert 'single "blocks" array' in prompt
+    assert '"type":"command_ref","id":"cmd_01"' in prompt
+    assert 'field named "answer"' not in prompt
+    assert "[[cmd_01]]" not in prompt
+    assert "write WSL option commands as single inline code" not in prompt
+    generic = _build_messages(question=question, result=replace(result, document_search=False))
+    assert 'field named "answer"' in generic[0]["content"]
+    assert 'single "blocks" array' not in generic[0]["content"]
+
+
+def test_structured_three_commands_render_in_order_without_reference_leaks() -> None:
+    result, _, context = _reference_fixture()
+    response = {"blocks": [
+        _structured_text("1. 관리자 PowerShell에서 설치합니다."),
+        _structured_ref("cmd_01"),
+        _structured_text("2. 설치 상태를 확인합니다."),
+        _structured_ref("cmd_03"),
+        _structured_text("3. 배포판 목록을 확인합니다."),
+        _structured_ref("cmd_02"),
+    ]}
+    expected = ("1. 관리자 PowerShell에서 설치합니다.\n`wsl --install`\n"
+                "2. 설치 상태를 확인합니다.\n`wsl.exe --list --verbose`\n"
+                "3. 배포판 목록을 확인합니다.\n`wsl --list --online`")
+    for _ in range(2):  # deterministic offline calculation, not provider retry
+        actual, reason = _validate_model_answer(response, context=context, document_search=True)
+        assert (actual, reason) == (expected, None)
+        rendered = _with_references(actual, result, source_section=context.source_section)
+        assert "cmd_" not in rendered and "CUDA" not in rendered
+        assert rendered.count("https://docs.example.org/wsl/install") == 1
+        assert "표시된 참고 출처에 귀속하지 않습니다" in rendered
+
+
+def test_structured_generic_command_exact_case_order_and_arguments() -> None:
+    from dataclasses import replace
+
+    result = replace(_result(evidence={"content": "Use `Tool --Fetch Alpha --verbose`."}),
+                     document_search=True)
+    context = _answer_context("fetch", result)
+    assert _validate_model_answer(
+        {"blocks": [_structured_text("조회합니다."), _structured_ref("cmd_01")]},
+        context=context, document_search=True,
+    ) == ("조회합니다.\n`Tool --Fetch Alpha --verbose`", None)
+
+
+def test_structured_text_only_and_non_document_contract() -> None:
+    from dataclasses import replace
+
+    result = replace(_result(evidence={"content": "Install the package."}), document_search=True)
+    context = _answer_context("install", result)
+    assert not context.command_examples
+    payload = {"blocks": [_structured_text("패키지를 설치합니다.")]}
+    assert _validate_model_answer(payload, context=context, document_search=True) == (
+        "패키지를 설치합니다.", None,
+    )
+    assert _validate_model_answer(
+        payload, context=context, document_search=False,
+    ) == (None, "MODEL_RESPONSE_SHAPE_INVALID")
+    assert _validate_model_answer(
+        {"answer": "패키지를 설치합니다."}, context=context, document_search=False,
+    ) == ("패키지를 설치합니다.", None)
+    assert _validate_model_answer(
+        {"blocks": [_structured_ref("cmd_01")]}, context=context, document_search=True,
+    ) == (None, "MODEL_ANSWER_COMMAND_UNGROUNDED")
+
+
+def test_structured_contract_rejects_legacy_shape_and_extra_fields() -> None:
+    _, _, context = _reference_fixture()
+    for payload in (
+        None, [], {"answer": "[[cmd_01]]"}, {"blocks": {}}, {"blocks": "text"},
+        {"blocks": [_structured_ref("cmd_01")], "answer": "text"},
+        {"blocks": [None]}, {"blocks": [["text", "value"]]},
+        {"blocks": [{"type": ["text"], "text": "value"}]},
+        {"blocks": [{"type": "code", "text": "value"}]},
+        {"blocks": [{"type": "text", "text": False}]},
+        {"blocks": [_structured_text(" ")]},
+        {"blocks": [{"type": "text", "text": "설명", "id": "cmd_01"}]},
+        {"blocks": [{"type": "command_ref", "id": 1}]},
+        {"blocks": [{"type": "command_ref", "id": "cmd_01", "text": "evil"}]},
+        {"blocks": [_structured_text("설명")] * 49},
+    ):
+        assert _validate_model_answer(payload, context=context, document_search=True) == (
+            None, "MODEL_RESPONSE_SHAPE_INVALID",
+        )
+    assert _validate_model_answer(
+        {"blocks": []}, context=context, document_search=True,
+    ) == (None, "MODEL_ANSWER_EMPTY")
+
+
+def test_structured_rejects_unknown_forged_and_noncanonical_ids(caplog) -> None:
+    import logging
+
+    _, _, context = _reference_fixture()
+    with caplog.at_level(logging.INFO):
+        for ref in ("cmd_00", "cmd_99", "CMD_01", "cmd_1", "cmd_０１", " cmd_01",
+                    "cmd_01 ", "cmd_01\n", "cmd_01 --PRIVATE_VALUE", "[[cmd_01]]"):
+            assert _validate_model_answer(
+                {"blocks": [_structured_ref(ref)]}, context=context, document_search=True,
+                request_id=uuid.uuid4(),
+            ) == (None, "MODEL_ANSWER_COMMAND_UNGROUNDED")
+    assert "category=UNKNOWN_ID" in caplog.text and "category=FORMAT" in caplog.text
+    assert "PRIVATE_VALUE" not in caplog.text and "cmd_01" not in caplog.text
+
+
+def test_structured_text_cannot_forge_slots_or_create_code_context(caplog) -> None:
+    import logging
+
+    _, _, context = _reference_fixture()
+    with caplog.at_level(logging.INFO):
+        for text in ("[[cmd_01]]", "cmd_01", "［［cmd_01］］",
+                     "```powershell", "~~~", "설명 `PRIVATE_VALUE`", "｀code｀"):
+            assert _validate_model_answer(
+                {"blocks": [_structured_text(text), _structured_ref("cmd_01")]},
+                context=context, document_search=True, request_id=uuid.uuid4(),
+            ) == (None, "MODEL_ANSWER_COMMAND_UNGROUNDED")
+    assert "category=FORMAT" in caplog.text and "category=CODE_CONTEXT" in caplog.text
+    assert "PRIVATE_VALUE" not in caplog.text and "cmd_01" not in caplog.text
+
+
+def test_structured_direct_options_and_split_option_sequence_fail_closed() -> None:
+    _, _, context = _reference_fixture()
+    for blocks in (
+        [_structured_text("wsl --install")],
+        [_structured_text("client --verify")],
+        [_structured_text("client"), _structured_text("--verify")],
+        [_structured_ref("cmd_01"), _structured_text("--extra")],
+    ):
+        assert _validate_model_answer(
+            {"blocks": blocks}, context=context, document_search=True,
+        ) == (None, "MODEL_ANSWER_COMMAND_UNGROUNDED")
+
+
+def test_structured_preserves_existing_security_and_limits() -> None:
+    _, _, context = _reference_fixture()
+    for value, reason in (
+        ("https://invented.example/a", "MODEL_ANSWER_LINK_REJECTED"),
+        ("<script>bad</script>", "MODEL_ANSWER_LINK_REJECTED"),
+        ("추가로 참고 문서 주소가 제공되지 않았습니다.", "MODEL_ANSWER_SOURCE_CONTRADICTION"),
+        ("[REDACTED]", "MODEL_ANSWER_REDACTED"),
+        ("[TRUNCATED]", "MODEL_ANSWER_REDACTED"),
+        ("\x1c설명", "MODEL_ANSWER_CONTROL_CHARACTER"),
+        (" " * 1500 + "설명", "MODEL_ANSWER_TOO_LONG"),
+        ("A" * 1480, "MODEL_ANSWER_TOO_LONG"),
+    ):
+        assert _validate_model_answer(
+            {"blocks": [_structured_ref("cmd_03"), _structured_text(value)]},
+            context=context, document_search=True,
+        ) == (None, reason)
+    assert _validate_model_answer(
+        {"blocks": [_structured_ref("cmd_01")] * 13},
+        context=context, document_search=True,
+    ) == (None, "MODEL_ANSWER_COMMAND_UNGROUNDED")
+    assert _validate_model_answer(
+        {"blocks": [_structured_ref("cmd_01")] * 12},
+        context=context, document_search=True,
+    )[1] is None
